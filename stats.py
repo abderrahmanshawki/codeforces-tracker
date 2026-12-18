@@ -278,7 +278,60 @@ def print_homework_table(results, problems):
                 row += '✗'.center(col_width)
         row += f' {sum(solutions)}/{len(problems)}'
         print(row)
+def get_group_stats(handles):
+    """Runs analyze_submissions for every student. Returns handle -> stats (or None if not found)."""
+    group_stats = {}
+    for number, handle in enumerate(handles, start=1):
+        print(f'Checking {handle} ({number}/{len(handles)})...')
+        group_stats[handle] = analyze_submissions(handle)
+    return group_stats
 
+def build_leaderboard(group_stats):
+    """Turns everyone's stats into ranked rows (handle, week, month, total), plus a list of handles not found."""
+    rows = []
+    not_found = []
+    for handle, stats in group_stats.items():
+        if stats is None:
+            not_found.append(handle)
+            continue
+        solved, topics, difficulties, last_week, last_month = stats
+        rows.append((handle, last_week, last_month, len(solved)))
+
+    # most solved this week first; ties broken by this month, then by total
+    rows = sorted(rows, key=lambda row: (row[1], row[2], row[3]), reverse=True)
+    return rows, not_found
+
+def print_leaderboard(rows, not_found):
+    """Prints the ranked leaderboard table."""
+    print()
+    print(f'Group leaderboard ({len(rows)} students)')
+    if not rows:
+        print('No students to show.')
+    else:
+        name_width = max([len('Student')] + [len(row[0]) for row in rows]) + 2
+        header = ('#'.ljust(5) + 'Student'.ljust(name_width)
+                  + 'This week'.rjust(11) + 'This month'.rjust(12) + 'Total'.rjust(8))
+        print(header)
+        print('-' * len(header))
+        for rank, (handle, week, month, total) in enumerate(rows, start=1):
+            row = (str(rank).ljust(5) + handle.ljust(name_width)
+                   + str(week).rjust(11) + str(month).rjust(12) + str(total).rjust(8))
+            if week == 0:
+                row += '   inactive this week'
+            print(row)
+
+    if not_found:
+        print()
+        print('Not found: ' + ', '.join(not_found))
+
+def leaderboard():
+    students = read_list('students.txt')
+    if students is None:
+        print('Could not find students.txt')
+        return
+    group_stats = get_group_stats(students)
+    rows, not_found = build_leaderboard(group_stats)
+    print_leaderboard(rows, not_found)
 
 # ---------------------------------------------------------------
 # Main part
@@ -320,11 +373,14 @@ def main():
     print('Choose an option: ')
     print('1. Student Report')
     print('2. Homework Checker')
+    print('3. Leaderboard')
     choice = input('Your choice: ').strip()
     if choice == '1':
         student_report()
     elif choice == '2':
         homework_checker()
+    elif choice == '3':
+        leaderboard()
     else:
         print('Invalid option!')
 
