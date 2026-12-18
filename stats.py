@@ -1,6 +1,7 @@
 import time
 import requests
 
+
 # ---------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------
@@ -278,6 +279,8 @@ def print_homework_table(results, problems):
                 row += '✗'.center(col_width)
         row += f' {sum(solutions)}/{len(problems)}'
         print(row)
+
+
 def get_group_stats(handles):
     """Runs analyze_submissions for every student. Returns handle -> stats (or None if not found)."""
     group_stats = {}
@@ -285,6 +288,7 @@ def get_group_stats(handles):
         print(f'Checking {handle} ({number}/{len(handles)})...')
         group_stats[handle] = analyze_submissions(handle)
     return group_stats
+
 
 def build_leaderboard(group_stats):
     """Turns everyone's stats into ranked rows (handle, week, month, total), plus a list of handles not found."""
@@ -300,6 +304,7 @@ def build_leaderboard(group_stats):
     # most solved this week first; ties broken by this month, then by total
     rows = sorted(rows, key=lambda row: (row[1], row[2], row[3]), reverse=True)
     return rows, not_found
+
 
 def print_leaderboard(rows, not_found):
     """Prints the ranked leaderboard table."""
@@ -324,14 +329,46 @@ def print_leaderboard(rows, not_found):
         print()
         print('Not found: ' + ', '.join(not_found))
 
-def leaderboard():
-    students = read_list('students.txt')
-    if students is None:
-        print('Could not find students.txt')
+
+def build_group_topics(group_stats):
+    """For each core topic: how many students are weak in it, and the group's average solved."""
+    found = [stats for stats in group_stats.values() if stats is not None]
+    rows = []
+    for topic in CORE_TOPICS:
+        weak_count = 0
+        total_solved = 0
+        for stats in found:
+            topics = stats[1]                    # the topics map is the 2nd item
+            solved_here = topics.get(topic, 0)
+            total_solved += solved_here
+            if solved_here < MIN_SOLVED:
+                weak_count += 1
+        if found:
+            average = total_solved / len(found)
+        else:
+            average = 0
+        rows.append((topic, weak_count, average))
+    # most weak students first; ties -> lower average first
+    rows = sorted(rows, key=lambda row: (row[1], -row[2]), reverse=True)
+    return rows, len(found)
+
+
+def print_group_topics(rows, num_students, how_many=5):
+    """Prints the core topics the group is weakest in."""
+    print()
+    print(f'Group weak topics ({num_students} students)')
+    if num_students == 0:
+        print('No students to show.')
         return
-    group_stats = get_group_stats(students)
-    rows, not_found = build_leaderboard(group_stats)
-    print_leaderboard(rows, not_found)
+    name_width = max(len(topic) for topic, _, _ in rows) + 2
+    header = 'Topic'.ljust(name_width) + 'Weak students'.rjust(15) + 'Avg solved'.rjust(13)
+    print(header)
+    print('-' * len(header))
+    for topic, weak_count, average in rows[:how_many]:
+        print(topic.ljust(name_width)
+              + f'{weak_count}/{num_students}'.rjust(15)
+              + f'{average:.1f}'.rjust(13))
+
 
 # ---------------------------------------------------------------
 # Main part
@@ -369,11 +406,32 @@ def homework_checker():
     print_homework_table(results, homework)
 
 
+def leaderboard():
+    students = read_list('students.txt')
+    if students is None:
+        print('Could not find students.txt')
+        return
+    group_stats = get_group_stats(students)
+    rows, not_found = build_leaderboard(group_stats)
+    print_leaderboard(rows, not_found)
+
+
+def group_topics_report():
+    students = read_list('students.txt')
+    if students is None:
+        print('Could not find students.txt')
+        return
+    group_stats = get_group_stats(students)
+    topic_rows, num_found = build_group_topics(group_stats)
+    print_group_topics(topic_rows, num_found)
+
+
 def main():
     print('Choose an option: ')
     print('1. Student Report')
     print('2. Homework Checker')
-    print('3. Leaderboard')
+    print('3. Group Leaderboard')
+    print('4. Group Weak Topics (instructor)')
     choice = input('Your choice: ').strip()
     if choice == '1':
         student_report()
@@ -381,6 +439,8 @@ def main():
         homework_checker()
     elif choice == '3':
         leaderboard()
+    elif choice == '4':
+        group_topics_report()
     else:
         print('Invalid option!')
 
