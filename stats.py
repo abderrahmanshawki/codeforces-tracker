@@ -212,9 +212,78 @@ def print_recommendations(topic, min_dif, max_dif, recommendations):
 
 
 # ---------------------------------------------------------------
+# Trainer tools
+# ---------------------------------------------------------------
+def read_list(filename):
+    """Reads a text file and returns its non-empty lines as a list, or None if the file is missing."""
+    try:
+        with open(filename) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return None
+
+    items = []
+    for line in lines:
+        line = line.strip()
+        if line:
+            items.append(line)
+
+    return items
+
+
+def check_homework(handles, problems):
+    """For each student, which homework problems they solved (True/False), or None if not found."""
+    results = {}
+    for number, handle in enumerate(handles, start=1):
+        print(f'Checking {handle} ({number}/{len(handles)})...')
+        stats = analyze_submissions(handle)
+        if stats is None:
+            results[handle] = None               # user not found (or Codeforces unreachable)
+            continue
+        solved_set = stats[0]
+        solutions = []
+        for problem in problems:
+            solutions.append(problem.upper() in solved_set)
+        results[handle] = solutions
+    return results
+
+
+def print_homework_table(results, problems):
+    """Prints a table of which student solved which homework problem."""
+    # How wide each column should be, so everything lines up
+    name_width = max([len('Student')] + [len(handle) for handle in results]) + 2
+    col_width = max([len(p) for p in problems] + [3]) + 2
+
+    # Header row: Student | each problem | Total
+    header = 'Student'.ljust(name_width)
+    for problem in problems:
+        header += problem.upper().center(col_width)
+    header += ' Total'
+
+    print()
+    print(f'Homework check ({len(problems)} problems)')
+    print(header)
+    print('-' * len(header))
+
+    # One row per student
+    for handle, solutions in results.items():
+        row = handle.ljust(name_width)
+        if solutions is None:
+            print(row + '(user not found)')
+            continue
+        for done in solutions:
+            if done:
+                row += '✓'.center(col_width)
+            else:
+                row += '✗'.center(col_width)
+        row += f' {sum(solutions)}/{len(problems)}'
+        print(row)
+
+
+# ---------------------------------------------------------------
 # Main part
 # ---------------------------------------------------------------
-def main():
+def student_report():
     handle = input('Please enter your handle: ').strip()
 
     user = get_user_info(handle)
@@ -235,6 +304,29 @@ def main():
     min_dif, max_dif = get_difficulty_range(user.get('rating', 800), solved_in_topic)
     recommendations = recommend_problems(target_topic, min_dif, max_dif, solved)
     print_recommendations(target_topic, min_dif, max_dif, recommendations)
+
+
+def homework_checker():
+    students = read_list('students.txt')
+    homework = read_list('homework.txt')
+    if students is None or homework is None:
+        print('Could not find students.txt or homework.txt')
+        return
+    results = check_homework(students, homework)
+    print_homework_table(results, homework)
+
+
+def main():
+    print('Choose an option: ')
+    print('1. Student Report')
+    print('2. Homework Checker')
+    choice = input('Your choice: ').strip()
+    if choice == '1':
+        student_report()
+    elif choice == '2':
+        homework_checker()
+    else:
+        print('Invalid option!')
 
 
 main()
