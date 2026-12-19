@@ -1,0 +1,349 @@
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# ---------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------
+API_URL = 'https://codeforces.com/api/'
+WEEK = 7 * 24 * 60 * 60          # seconds in a week
+MONTH = 30 * 24 * 60 * 60        # seconds in 30 days
+UNRATED = 9999                   # stand-in rating for problems with no difficulty
+MIN_SOLVED = 10                  # solves needed in a topic before moving to a new one
+WAIT_SECONDS = 2                 # pause between Codeforces requests (rate limit)
+HOW_MANY = 3                     # how many problems to recommend
+NEW_TOPIC_DROP = 300             # how much easier to start a brand-new topic
+COMFORT_SOLVED = 5               # solves in a topic before going above the user's rating
+STRETCH = 200                    # how far above their rating once comfortable
+CORE_TOPICS = ['implementation', 'math', 'greedy', 'brute force',
+               'constructive algorithms', 'sortings', 'strings',
+               'number theory', 'binary search', 'two pointers',
+               'dp', 'graphs', 'dfs and similar', 'trees',
+               'data structures']
+
+last_request_time = 0            # when the last Codeforces request finished
+
+
+# ---------------------------------------------------------------
+# Talking to Codeforces
+# ---------------------------------------------------------------
+def fetch(method, params):
+    """Ask Codeforces for data. Returns the 'result' part, or None if anything failed."""
+    global last_request_time
+    wait = WAIT_SECONDS - (time.time() - last_request_time)
+    if wait > 0:
+        time.sleep(wait)                         # only wait for what's left of the 2 seconds
+
+    url = API_URL + method + '?' + urllib.parse.urlencode(params)
+    request = urllib.request.Request(url, headers={'User-Agent': 'codeforces-tracker'})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            data = json.loads(response.read().decode())
+    except urllib.error.HTTPError as error:
+        # Codeforces answers "user not found" with an error code, but still sends JSON
+        try:
+            data = json.loads(error.read().decode())
+        except ValueError:
+            data = {}
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        data = {}                                # no internet, timeout, or a broken reply
+    finally:
+        last_request_time = time.time()
+
+    if data.get('status') != 'OK':
+        return None
+    return data['result']
+
+
+def make_problem_id(problem):
+    """Turn a problem (or a problem statistic) into an ID like '1900A'."""
+    return str(problem.get('contestId')) + problem.get('index', '')
+
+
+def make_problem_link(problem):
+    return f"https://codeforces.com/problemset/problem/{problem.get('contestId')}/{problem.get('index', '')}"
+
+
+# ---------------------------------------------------------------
+# Getting and analysing a user's data
+# ---------------------------------------------------------------
+def get_user_info(handle):
+    """Returns the user's info map, or None if the user doesn't exist."""
+    result = fetch('user.info', {'handles': handle})
+    if result is None:
+        return None
+    return result[0]
+
+
+def analyze_submissions(handle):
+    """Goes through all submissions and returns the user's solving stats, or None on failure."""
+    submissions = fetch('user.status', {'handle': handle})
+    if submissions is None:
+        return None
+
+    now = time.time()
+    solved = set()
+    topics = {}
+    difficulties = {}
+    last_week = 0
+    last_month = 0
+
+    for sub in reversed(submissions):            # oldest first -> first solve time is kept
+        if sub.get('verdict') != 'OK':
+            continue
+        problem = sub['problem']
+        problem_id = make_problem_id(problem)
+        if problem_id in solved:
+            continue
+        solved.add(problem_id)
+
+        if now - sub['creationTimeSeconds'] <= MONTH:
+            last_month += 1
+        if now - sub['creationTimeSeconds'] <= WEEK:
+            last_week += 1
+
+        prob_rating = problem.get('rating', UNRATED)
+        difficulties[prob_rating] = difficulties.get(prob_rating, 0) + 1
+        for tag in problem.get('tags', []):
+            topics[tag] = topics.get(tag, 0) + 1
+
+    return solved, topics, difficulties, last_week, last_month
+
+
+def get_group_stats(handles):
+    """Runs analyze_submissions for every student. Returns handle -> stats (or None if not found)."""
+    group_stats = {}
+    for handle in handles:
+        group_stats[handle] = analyze_submissions(handle)
+    return group_stats
+
+
+# ---------------------------------------------------------------
+# Recommendations
+# ---------------------------------------------------------------
+def pick_target_topic(topics):
+    """Weakest started core topic, or the next new one once the weakest has MIN_SOLVED solves."""
+    started = []
+    not_started = []
+    for topic in CORE_TOPICS:
+        if topics.get(topic, 0) == 0:
+            not_started.append(topic)
+        else:
+            started.append(topic)
+
+    if started:
+        target = min(started, key=lambda topic: topics.get(topic, 0))
+    else:
+        target = not_started[0]                  # complete beginner
+
+    if topics.get(target, 0) >= MIN_SOLVED and not_started:
+        target = not_started[0]                  # ready for a new topic
+    return target
+
+
+def get_difficulty_range(user_rating, solved_in_topic):
+    """Range of problem difficulties to recommend, based on rating and topic experience."""
+    base = max(user_rating, 800)                 # at least 800
+    base = min(base, 3300)                       # at most 3300
+    base = base // 100 * 100                     # round down to nearest 100
+
+    if solved_in_topic == 0:                     # brand new topic -> easier
+        min_dif = max(base - NEW_TOPIC_DROP, 800)
+        max_dif = min_dif + 200
+    elif solved_in_topic < COMFORT_SOLVED:       # just started -> at their level
+        min_dif = base
+        max_dif = base
+    else:                                        # comfortable -> stretch above
+        min_dif = base
+        max_dif = base + STRETCH
+    return min_dif, max_dif
+
+
+def recommend_problems(topic, min_dif, max_dif, solved):
+    """Most-solved unsolved problems in the topic and range, or None if the request failed."""
+    result = fetch('problemset.problems', {'tags': topic})
+    if result is None:
+        return None
+
+    solved_counts = {}
+    for stat in result['problemStatistics']:
+        solved_counts[make_problem_id(stat)] = stat['solvedCount']
+
+    candidates = []
+    for cand in result['problems']:
+        cand_rating = cand.get('rating')
+        if cand_rating is None:
+            continue                             # no difficulty -> skip
+        if not (min_dif <= cand_rating <= max_dif):
+            continue                             # outside the range -> skip
+        cand_id = make_problem_id(cand)
+        if cand_id in solved:
+            continue                             # already solved -> skip
+        candidates.append((cand, solved_counts.get(cand_id, 0)))
+
+    candidates = sorted(candidates, key=lambda c: c[1], reverse=True)
+    return candidates[:HOW_MANY]
+
+
+# ---------------------------------------------------------------
+# Building the answers (these replace the print functions)
+# ---------------------------------------------------------------
+def build_student_report(handle):
+    """Everything the student report shows, as data. Returns None if the user wasn't found."""
+    user = get_user_info(handle)
+    if user is None:
+        return None
+    stats = analyze_submissions(user['handle'])
+    if stats is None:
+        return None
+    solved, topics, difficulties, last_week, last_month = stats
+
+    sorted_topics = sorted(topics.items(), key=lambda t: t[1], reverse=True)
+    strongest = sorted_topics[:5]
+    weakest = list(reversed(sorted_topics[5:][-5:]))
+
+    by_difficulty = []
+    for difficulty, count in sorted(difficulties.items()):
+        if difficulty == UNRATED:
+            by_difficulty.append({'difficulty': 'unrated', 'count': count})
+        else:
+            by_difficulty.append({'difficulty': difficulty, 'count': count})
+
+    target_topic = pick_target_topic(topics)
+    min_dif, max_dif = get_difficulty_range(user.get('rating', 800), topics.get(target_topic, 0))
+    recommendations = recommend_problems(target_topic, min_dif, max_dif, solved)
+    problems = []
+    for cand, count in recommendations or []:
+        problems.append({
+            'id': make_problem_id(cand),
+            'name': cand['name'],
+            'rating': cand.get('rating'),
+            'solved_by': count,
+            'link': make_problem_link(cand),
+        })
+
+    return {
+        'handle': user['handle'],
+        'rank': user.get('rank', 'unrated'),
+        'rating': user.get('rating', 'unrated'),
+        'max_rating': user.get('maxRating', 'unrated'),
+        'problems_solved': len(solved),
+        'solved_last_week': last_week,
+        'solved_last_month': last_month,
+        'strongest_topics': [{'topic': tag, 'count': count} for tag, count in strongest],
+        'weakest_topics': [{'topic': tag, 'count': count} for tag, count in weakest],
+        'solved_by_difficulty': by_difficulty,
+        'recommendations': {
+            'topic': target_topic,
+            'min_difficulty': min_dif,
+            'max_difficulty': max_dif,
+            'problems': problems,
+            'could_not_reach_codeforces': recommendations is None,
+        },
+    }
+
+
+def build_homework(handles, problems):
+    """Which student solved which homework problem."""
+    problems = [p.upper() for p in problems]
+    students = []
+    not_found = []
+    for handle, stats in get_group_stats(handles).items():
+        if stats is None:
+            not_found.append(handle)
+            continue
+        solved = stats[0]
+        done = {problem: problem in solved for problem in problems}
+        students.append({'handle': handle, 'solved': done, 'total': sum(done.values())})
+    return {'problems': problems, 'students': students, 'not_found': not_found}
+
+
+def build_leaderboard(handles):
+    """Students ranked by problems solved this week, then this month, then in total."""
+    rows = []
+    not_found = []
+    for handle, stats in get_group_stats(handles).items():
+        if stats is None:
+            not_found.append(handle)
+            continue
+        solved, topics, difficulties, last_week, last_month = stats
+        rows.append({'handle': handle, 'this_week': last_week,
+                     'this_month': last_month, 'total': len(solved),
+                     'inactive_this_week': last_week == 0})
+    rows = sorted(rows, key=lambda r: (r['this_week'], r['this_month'], r['total']), reverse=True)
+    for rank, row in enumerate(rows, start=1):
+        row['rank'] = rank
+    return {'leaderboard': rows, 'not_found': not_found}
+
+
+def build_group_topics(handles, how_many=5):
+    """The core topics where the most students are weak."""
+    group_stats = get_group_stats(handles)
+    found = [stats for stats in group_stats.values() if stats is not None]
+    not_found = [handle for handle, stats in group_stats.items() if stats is None]
+    rows = []
+    for topic in CORE_TOPICS:
+        weak_count = 0
+        total_solved = 0
+        for stats in found:
+            solved_here = stats[1].get(topic, 0)  # the topics map is the 2nd item
+            total_solved += solved_here
+            if solved_here < MIN_SOLVED:
+                weak_count += 1
+        average = total_solved / len(found) if found else 0
+        rows.append({'topic': topic, 'weak_students': weak_count, 'average_solved': round(average, 1)})
+    # most weak students first; ties -> lower average first
+    rows = sorted(rows, key=lambda r: (r['weak_students'], -r['average_solved']), reverse=True)
+    return {'students_found': len(found), 'weak_topics': rows[:how_many], 'not_found': not_found}
+
+
+# ---------------------------------------------------------------
+# Lambda entry point
+# ---------------------------------------------------------------
+def respond(status_code, body):
+    """Wraps an answer in the format AWS expects."""
+    return {
+        'statusCode': status_code,
+        'headers': {'Content-Type': 'application/json'},
+        'body': json.dumps(body),
+    }
+
+
+def split_list(text):
+    """'a, b,c' -> ['a', 'b', 'c']"""
+    return [item.strip() for item in (text or '').split(',') if item.strip()]
+
+
+def lambda_handler(event, context):
+    """AWS calls this function. The request details are in `event`."""
+    # From a web link the details arrive in 'queryStringParameters';
+    # from the Lambda test button they are the event itself.
+    params = event.get('queryStringParameters') or event
+    action = params.get('action', 'student')
+
+    if action == 'student':
+        handle = (params.get('handle') or '').strip()
+        if not handle:
+            return respond(400, {'error': 'Please give a handle, e.g. ?handle=tourist'})
+        report = build_student_report(handle)
+        if report is None:
+            return respond(404, {'error': f'User {handle} not found (or Codeforces could not be reached)'})
+        return respond(200, report)
+
+    handles = split_list(params.get('handles'))
+    if not handles:
+        return respond(400, {'error': 'Please give student handles, e.g. ?handles=tourist,Petr'})
+
+    if action == 'leaderboard':
+        return respond(200, build_leaderboard(handles))
+    if action == 'group_topics':
+        return respond(200, build_group_topics(handles))
+    if action == 'homework':
+        problems = split_list(params.get('problems'))
+        if not problems:
+            return respond(400, {'error': 'Please give problems, e.g. ?problems=4A,1A'})
+        return respond(200, build_homework(handles, problems))
+
+    return respond(400, {'error': f'Unknown action: {action}'})
