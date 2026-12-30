@@ -5,6 +5,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
+ 
+import boto3                     # Amazon's own library, already installed in Lambda
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import BotoCoreError, ClientError
  
 # ---------------------------------------------------------------
 # Settings
@@ -26,6 +31,12 @@ CORE_TOPICS = ['implementation', 'math', 'greedy', 'brute force',
                'data structures']
 TRAINER_ACTIONS = ['homework', 'group_topics']   # only the trainer can use these
  
+TABLE_NAME = 'codeforces-snapshots'
+JORDAN_TIME = timezone(timedelta(hours=3))
+MAX_AGE = 25 * 60 * 60           # reuse saved results for up to 25 hours (a day + a little extra)
+HISTORY_DAYS = 90                # how many saved days the progress report shows
+ 
+table = boto3.resource('dynamodb', region_name='eu-north-1').Table(TABLE_NAME)
 last_request_time = 0            # when the last Codeforces request finished
  
  
@@ -124,6 +135,65 @@ def get_group_stats(handles):
  
  
 # ---------------------------------------------------------------
+# Saving and loading results (DynamoDB)
+# ---------------------------------------------------------------
+def save_snapshot(handle, stats, rating=None):
+    """Saves today's numbers for one student. A second save on the same day replaces the first."""
+    solved, topics, difficulties, last_week, last_month = stats
+    snapshot = {
+        'handle': handle.lower(),                # 'Tourist' and 'tourist' are the same user
+        'date': datetime.now(JORDAN_TIME).strftime('%Y-%m-%d'),
+        'saved_at': int(time.time()),
+        'total': len(solved),
+        'this_week': last_week,
+        'this_month': last_month,
+        'topics': topics,
+    }
+    if rating is not None:
+        snapshot['rating'] = rating
+    try:
+        table.put_item(Item=snapshot)
+        saved = True
+    except (ClientError, BotoCoreError) as error:
+        print('Could not save snapshot:', error)  # shows up in the function's logs
+        saved = False
+    return snapshot, saved
+ 
+ 
+def load_snapshots(handle, how_many):
+    """The newest saved days for one student, newest first. Empty list if there are none."""
+    try:
+        result = table.query(KeyConditionExpression=Key('handle').eq(handle.lower()),
+                             ScanIndexForward=False, Limit=how_many)
+    except (ClientError, BotoCoreError) as error:
+        print('Could not load snapshots:', error)
+        return []
+    snapshots = result['Items']
+    for snapshot in snapshots:                   # DynamoDB returns its own number type -> make them int
+        for field in ('saved_at', 'total', 'this_week', 'this_month', 'rating'):
+            if field in snapshot:
+                snapshot[field] = int(snapshot[field])
+        snapshot['topics'] = {tag: int(count) for tag, count in snapshot['topics'].items()}
+    return snapshots
+ 
+ 
+def get_group_snapshots(handles):
+    """Like get_group_stats, but uses saved results when they are fresh enough."""
+    group = {}
+    for handle in handles:
+        saved = load_snapshots(handle, 1)
+        if saved and time.time() - saved[0]['saved_at'] <= MAX_AGE:
+            group[handle] = saved[0]             # fast: no Codeforces request
+            continue
+        stats = analyze_submissions(handle)
+        if stats is None:
+            group[handle] = None
+        else:
+            group[handle] = save_snapshot(handle, stats)[0]
+    return group
+ 
+ 
+# ---------------------------------------------------------------
 # Recommendations
 # ---------------------------------------------------------------
 def pick_target_topic(topics):
@@ -202,6 +272,7 @@ def build_student_report(handle):
     if stats is None:
         return None
     solved, topics, difficulties, last_week, last_month = stats
+    snapshot, saved = save_snapshot(user['handle'], stats, user.get('rating'))
  
     sorted_topics = sorted(topics.items(), key=lambda t: t[1], reverse=True)
     strongest = sorted_topics[:5]
@@ -233,6 +304,7 @@ def build_student_report(handle):
         'rating': user.get('rating', 'unrated'),
         'max_rating': user.get('maxRating', 'unrated'),
         'problems_solved': len(solved),
+        'saved_today': saved,
         'solved_last_week': last_week,
         'solved_last_month': last_month,
         'strongest_topics': [{'topic': tag, 'count': count} for tag, count in strongest],
@@ -267,14 +339,15 @@ def build_leaderboard(handles):
     """Students ranked by problems solved this week, then this month, then in total."""
     rows = []
     not_found = []
-    for handle, stats in get_group_stats(handles).items():
-        if stats is None:
+    for handle, snapshot in get_group_snapshots(handles).items():
+        if snapshot is None:
             not_found.append(handle)
             continue
-        solved, topics, difficulties, last_week, last_month = stats
-        rows.append({'handle': handle, 'this_week': last_week,
-                     'this_month': last_month, 'total': len(solved),
-                     'inactive_this_week': last_week == 0})
+        updated = datetime.fromtimestamp(snapshot['saved_at'], JORDAN_TIME)
+        rows.append({'handle': handle, 'this_week': snapshot['this_week'],
+                     'this_month': snapshot['this_month'], 'total': snapshot['total'],
+                     'inactive_this_week': snapshot['this_week'] == 0,
+                     'updated': updated.strftime('%Y-%m-%d %H:%M')})
     rows = sorted(rows, key=lambda r: (r['this_week'], r['this_month'], r['total']), reverse=True)
     for rank, row in enumerate(rows, start=1):
         row['rank'] = rank
@@ -283,15 +356,15 @@ def build_leaderboard(handles):
  
 def build_group_topics(handles, how_many=5):
     """The core topics where the most students are weak."""
-    group_stats = get_group_stats(handles)
-    found = [stats for stats in group_stats.values() if stats is not None]
-    not_found = [handle for handle, stats in group_stats.items() if stats is None]
+    group = get_group_snapshots(handles)
+    found = [snapshot for snapshot in group.values() if snapshot is not None]
+    not_found = [handle for handle, snapshot in group.items() if snapshot is None]
     rows = []
     for topic in CORE_TOPICS:
         weak_count = 0
         total_solved = 0
-        for stats in found:
-            solved_here = stats[1].get(topic, 0)  # the topics map is the 2nd item
+        for snapshot in found:
+            solved_here = snapshot['topics'].get(topic, 0)
             total_solved += solved_here
             if solved_here < MIN_SOLVED:
                 weak_count += 1
@@ -300,6 +373,24 @@ def build_group_topics(handles, how_many=5):
     # most weak students first; ties -> lower average first
     rows = sorted(rows, key=lambda r: (r['weak_students'], -r['average_solved']), reverse=True)
     return {'students_found': len(found), 'weak_topics': rows[:how_many], 'not_found': not_found}
+ 
+ 
+def build_progress(handle):
+    """One student's saved days, oldest first, and how much changed. None if nothing is saved."""
+    snapshots = load_snapshots(handle, HISTORY_DAYS)
+    if not snapshots:
+        return None
+    snapshots.reverse()                          # oldest first
+    days = []
+    for snapshot in snapshots:
+        days.append({'date': snapshot['date'], 'total': snapshot['total'],
+                     'rating': snapshot.get('rating')})
+    return {
+        'handle': handle,
+        'since': days[0]['date'],
+        'newly_solved': days[-1]['total'] - days[0]['total'],
+        'days': days,
+    }
  
  
 # ---------------------------------------------------------------
@@ -346,6 +437,15 @@ def lambda_handler(event, context):
         if report is None:
             return respond(404, {'error': f'User {handle} not found (or Codeforces could not be reached)'})
         return respond(200, report)
+ 
+    if action == 'progress':
+        handle = (params.get('handle') or '').strip()
+        if not handle:
+            return respond(400, {'error': 'Please give a handle, e.g. ?action=progress&handle=tourist'})
+        progress = build_progress(handle)
+        if progress is None:
+            return respond(404, {'error': f'Nothing saved for {handle} yet. Open their report first.'})
+        return respond(200, progress)
  
     handles = split_list(params.get('handles'))
     if not handles:
