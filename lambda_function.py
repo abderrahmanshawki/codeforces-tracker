@@ -394,6 +394,25 @@ def build_progress(handle):
  
  
 # ---------------------------------------------------------------
+# Daily update (started by a timer, not by the web link)
+# ---------------------------------------------------------------
+def run_daily_update():
+    """Saves today's numbers for every student in the STUDENTS list."""
+    updated = []
+    failed = []
+    for handle in split_list(os.environ.get('STUDENTS')):
+        user = get_user_info(handle)
+        stats = analyze_submissions(handle) if user else None
+        if stats and save_snapshot(user['handle'], stats, user.get('rating'))[1]:
+            updated.append(handle)
+        else:
+            failed.append(handle)                # wrong handle, or Codeforces/DynamoDB failed
+    result = {'updated': updated, 'failed': failed}
+    print('Daily update:', result)               # shows up in the function's logs
+    return result
+ 
+ 
+# ---------------------------------------------------------------
 # Lambda entry point
 # ---------------------------------------------------------------
 def respond(status_code, body):
@@ -421,6 +440,10 @@ def is_trainer(params):
  
 def lambda_handler(event, context):
     """AWS calls this function. The request details are in `event`."""
+    # Web requests always have a 'requestContext', so the link can't start the daily update.
+    if event.get('action') == 'daily_update' and 'requestContext' not in event:
+        return run_daily_update()
+ 
     # From a web link the details arrive in 'queryStringParameters';
     # from the Lambda test button they are the event itself.
     params = event.get('queryStringParameters') or event
@@ -447,7 +470,8 @@ def lambda_handler(event, context):
             return respond(404, {'error': f'Nothing saved for {handle} yet. Open their report first.'})
         return respond(200, progress)
  
-    handles = split_list(params.get('handles'))
+    # No handles in the request -> use the whole STUDENTS list
+    handles = split_list(params.get('handles') or os.environ.get('STUDENTS'))
     if not handles:
         return respond(400, {'error': 'Please give student handles, e.g. ?handles=tourist,Petr'})
  
