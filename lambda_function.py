@@ -1,6 +1,8 @@
+import base64
 import hmac
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -30,13 +32,18 @@ CORE_TOPICS = ['implementation', 'math', 'greedy', 'brute force',
                'number theory', 'binary search', 'two pointers',
                'dp', 'graphs', 'dfs and similar', 'trees',
                'data structures']
-TRAINER_ACTIONS = ['homework', 'group_topics']   # only the trainer can use these
+TRAINER_ACTIONS = ['homework', 'group_topics', 'students', 'add_students', 'remove_student']
+CHANGE_ACTIONS = ['join', 'add_students', 'remove_student']   # these change the student list
  
 TABLE_NAME = 'codeforces-snapshots'
 JORDAN_TIME = timezone(timedelta(hours=3))
 MAX_AGE = 25 * 60 * 60           # reuse saved results for up to 25 hours (a day + a little extra)
 REFRESH_AGE = 5 * 60             # the Refresh button fetches again only after 5 minutes
 DAILY_AGE = 60 * 60              # the daily update skips students updated in the last hour
+HOMEWORK_AGE = 10 * 60           # homework looks again if a problem is missing after 10 minutes
+WEB_SECONDS = 18                 # stop asking Codeforces after this, so the link can answer in time
+MAX_STUDENTS = 200               # the nightly update needs about 5 seconds per student
+STUDENT_LIST = '#students'       # where the list is kept in the table ('#' can't be in a username)
 HISTORY_DAYS = 90                # how many saved days the progress report shows
  
 table = boto3.resource('dynamodb', region_name='eu-north-1').Table(TABLE_NAME)
@@ -71,15 +78,37 @@ def fetch_once(method, params):
         last_request_time = time.time()
  
  
-def fetch(method, params):
-    """Ask Codeforces for data. Returns the 'result' part, or None if anything failed."""
+def ask(method, params):
+    """Like fetch_once, but tries again when Codeforces says we are asking too fast."""
     for attempt in range(MAX_TRIES):
         data = fetch_once(method, params)
-        if data.get('status') == 'OK':
-            return data['result']
         if 'limit exceeded' not in data.get('comment', '').lower():
-            return None                          # a real error, so trying again won't help
-    return None
+            break
+    return data
+ 
+ 
+def fetch(method, params):
+    """Ask Codeforces for data. Returns the 'result' part, or None if anything failed."""
+    data = ask(method, params)
+    return data['result'] if data.get('status') == 'OK' else None
+ 
+ 
+def find_users(handles):
+    """Checks many usernames with one request. Returns (real usernames, not found)."""
+    left = list(handles)
+    not_found = []
+    while left:
+        data = ask('user.info', {'handles': ';'.join(left)})
+        if data.get('status') == 'OK':
+            return [user['handle'] for user in data['result']], not_found
+        # Codeforces names one wrong username at a time -> take it out and ask again
+        wrong = re.search(r'handle (\S+) not found', data.get('comment', ''))
+        known = [h for h in left if wrong and h.lower() == wrong.group(1).lower()]
+        if not known:
+            return None, []                      # Codeforces could not be reached
+        not_found += known
+        left = [h for h in left if h not in known]
+    return [], not_found
  
  
 def make_problem_id(problem):
@@ -137,14 +166,6 @@ def analyze_submissions(handle):
     return solved, topics, difficulties, last_week, last_month
  
  
-def get_group_stats(handles):
-    """Runs analyze_submissions for every student. Returns handle -> stats (or None if not found)."""
-    group_stats = {}
-    for handle in handles:
-        group_stats[handle] = analyze_submissions(handle)
-    return group_stats
- 
- 
 # ---------------------------------------------------------------
 # Saving and loading results (DynamoDB)
 # ---------------------------------------------------------------
@@ -159,6 +180,7 @@ def save_snapshot(handle, stats, rating=None, report=None):
         'this_week': last_week,
         'this_month': last_month,
         'topics': topics,
+        'solved': ' '.join(sorted(solved)),      # for the homework checker
     }
     if rating is not None:
         snapshot['rating'] = rating
@@ -166,11 +188,9 @@ def save_snapshot(handle, stats, rating=None, report=None):
         snapshot['report'] = json.dumps(report)  # the whole report, ready to send again
     try:
         table.put_item(Item=snapshot)
-        saved = True
     except (ClientError, BotoCoreError) as error:
         print('Could not save snapshot:', error)  # shows up in the function's logs
-        saved = False
-    return snapshot, saved
+    return snapshot
  
  
 def load_snapshots(handle, how_many):
@@ -194,20 +214,76 @@ def is_fresh(snapshot, max_age):
     return time.time() - snapshot['saved_at'] <= max_age
  
  
-def get_group_snapshots(handles):
-    """Like get_group_stats, but uses saved results when they are fresh enough."""
+def homework_done(snapshot, problems):
+    return set(problems) <= set(snapshot.get('solved', '').split())
+ 
+ 
+def get_group_snapshots(handles, problems=()):
+    """Saved results for every student. Returns (handle -> snapshot, not found, still to load).
+ 
+    Students with nothing fresh saved are fetched from Codeforces while there is time left.
+    With `problems`, students who haven't solved them all are checked again too.
+    """
+    started = time.time()
     group = {}
+    to_fetch = []
     for handle in handles:
         saved = load_snapshots(handle, 1)
-        if saved and is_fresh(saved[0], MAX_AGE):
-            group[handle] = saved[0]             # fast: no Codeforces request
+        if saved:
+            group[handle] = saved[0]
+        fresh = saved and is_fresh(saved[0], MAX_AGE)
+        if fresh and problems and not homework_done(saved[0], problems):
+            fresh = 'solved' in saved[0] and is_fresh(saved[0], HOMEWORK_AGE)
+        if not fresh:
+            to_fetch.append(handle)
+ 
+    # Longest waiting first, so everyone gets a turn if this is run again
+    to_fetch.sort(key=lambda handle: group[handle]['saved_at'] if handle in group else 0)
+    not_found = []
+    waiting = []
+    for handle in to_fetch:
+        if time.time() - started > WEB_SECONDS:
+            waiting.append(handle)
             continue
-        stats = analyze_submissions(handle)
-        if stats is None:
-            group[handle] = None
-        else:
-            group[handle] = save_snapshot(handle, stats)[0]
-    return group
+        snapshot, report = make_snapshot(handle)
+        if snapshot:
+            group[handle] = snapshot
+        elif handle not in group:
+            not_found.append(handle)
+    return group, not_found, waiting
+ 
+ 
+# ---------------------------------------------------------------
+# The student list (kept in the same table)
+# ---------------------------------------------------------------
+def get_students():
+    """Everyone on the list, as usernames in alphabetical order."""
+    students = [item['name'] for item in read_student_list()]
+    if not students:                             # first time: copy the old STUDENTS setting
+        students = split_list(os.environ.get('STUDENTS'))
+        for name in students:
+            add_student(name)
+    return sorted(students, key=str.lower)
+ 
+ 
+def read_student_list():
+    try:
+        return table.query(KeyConditionExpression=Key('handle').eq(STUDENT_LIST))['Items']
+    except (ClientError, BotoCoreError) as error:
+        print('Could not load the student list:', error)
+        return []
+ 
+ 
+def add_student(name):
+    table.put_item(Item={'handle': STUDENT_LIST, 'date': name.lower(), 'name': name})
+ 
+ 
+def remove_student(name):
+    table.delete_item(Key={'handle': STUDENT_LIST, 'date': name.lower()})
+ 
+ 
+def is_student(name):
+    return name.lower() in [student.lower() for student in get_students()]
  
  
 # ---------------------------------------------------------------
@@ -291,17 +367,18 @@ def build_student_report(handle, max_age):
         saved_report = json.loads(saved[0]['report'])
         if is_fresh(saved[0], max_age):
             return saved_report                  # fast: no Codeforces request
-    return fetch_student_report(handle) or saved_report   # an old report is better than none
+    snapshot, report = make_snapshot(handle)
+    return report or saved_report                # an old report is better than none
  
  
-def fetch_student_report(handle):
-    """Makes a new report from Codeforces and saves it. Returns None if the user wasn't found."""
+def make_snapshot(handle):
+    """Gets new data from Codeforces and saves it. Returns (snapshot, report), or (None, None)."""
     user = get_user_info(handle)
     if user is None:
-        return None
+        return None, None
     stats = analyze_submissions(user['handle'])
     if stats is None:
-        return None
+        return None, None
     solved, topics, difficulties, last_week, last_month = stats
  
     sorted_topics = sorted(topics.items(), key=lambda t: t[1], reverse=True)
@@ -349,49 +426,47 @@ def fetch_student_report(handle):
         },
     }
     # A report without recommendations isn't kept, so the next visit tries again
-    save_snapshot(user['handle'], stats, user.get('rating'), report if recommendations is not None else None)
-    return report
+    keep = report if recommendations is not None else None
+    return save_snapshot(user['handle'], stats, user.get('rating'), keep), report
+ 
+ 
+def show_time(snapshot):
+    return datetime.fromtimestamp(snapshot['saved_at'], JORDAN_TIME).strftime('%Y-%m-%d %H:%M')
  
  
 def build_homework(handles, problems):
     """Which student solved which homework problem."""
     problems = [p.upper() for p in problems]
+    group, not_found, waiting = get_group_snapshots(handles, problems)
     students = []
-    not_found = []
-    for handle, stats in get_group_stats(handles).items():
-        if stats is None:
-            not_found.append(handle)
-            continue
-        solved = stats[0]
+    for handle, snapshot in group.items():
+        solved = snapshot.get('solved', '').split()
         done = {problem: problem in solved for problem in problems}
-        students.append({'handle': handle, 'solved': done, 'total': sum(done.values())})
-    return {'problems': problems, 'students': students, 'not_found': not_found}
+        students.append({'handle': handle, 'solved': done, 'total': sum(done.values()),
+                         'updated': show_time(snapshot)})
+    students.sort(key=lambda s: (-s['total'], s['handle'].lower()))
+    return {'problems': problems, 'students': students, 'not_found': not_found, 'waiting': waiting}
  
  
 def build_leaderboard(handles):
     """Students ranked by problems solved this week, then this month, then in total."""
     rows = []
-    not_found = []
-    for handle, snapshot in get_group_snapshots(handles).items():
-        if snapshot is None:
-            not_found.append(handle)
-            continue
-        updated = datetime.fromtimestamp(snapshot['saved_at'], JORDAN_TIME)
+    group, not_found, waiting = get_group_snapshots(handles)
+    for handle, snapshot in group.items():
         rows.append({'handle': handle, 'this_week': snapshot['this_week'],
                      'this_month': snapshot['this_month'], 'total': snapshot['total'],
                      'inactive_this_week': snapshot['this_week'] == 0,
-                     'updated': updated.strftime('%Y-%m-%d %H:%M')})
+                     'updated': show_time(snapshot)})
     rows = sorted(rows, key=lambda r: (r['this_week'], r['this_month'], r['total']), reverse=True)
     for rank, row in enumerate(rows, start=1):
         row['rank'] = rank
-    return {'leaderboard': rows, 'not_found': not_found}
+    return {'leaderboard': rows, 'not_found': not_found, 'waiting': waiting}
  
  
 def build_group_topics(handles, how_many=5):
     """The core topics where the most students are weak."""
-    group = get_group_snapshots(handles)
-    found = [snapshot for snapshot in group.values() if snapshot is not None]
-    not_found = [handle for handle, snapshot in group.items() if snapshot is None]
+    group, not_found, waiting = get_group_snapshots(handles)
+    found = list(group.values())
     rows = []
     for topic in CORE_TOPICS:
         weak_count = 0
@@ -405,7 +480,8 @@ def build_group_topics(handles, how_many=5):
         rows.append({'topic': topic, 'weak_students': weak_count, 'average_solved': round(average, 1)})
     # most weak students first; ties -> lower average first
     rows = sorted(rows, key=lambda r: (r['weak_students'], -r['average_solved']), reverse=True)
-    return {'students_found': len(found), 'weak_topics': rows[:how_many], 'not_found': not_found}
+    return {'students_found': len(found), 'weak_topics': rows[:how_many],
+            'not_found': not_found, 'waiting': waiting}
  
  
 def build_progress(handle):
@@ -430,14 +506,14 @@ def build_progress(handle):
 # Daily update (started by a timer, not by the web link)
 # ---------------------------------------------------------------
 def run_daily_update():
-    """Saves today's numbers for every student in the STUDENTS list."""
+    """Saves today's numbers for every student on the list."""
     updated = []
     failed = []
-    for handle in split_list(os.environ.get('STUDENTS')):
+    for handle in get_students():
         saved = load_snapshots(handle, 1)
         if saved and is_fresh(saved[0], DAILY_AGE):
             updated.append(handle)               # already done, e.g. if this run is a retry
-        elif fetch_student_report(handle):
+        elif make_snapshot(handle)[0]:
             updated.append(handle)
         else:
             failed.append(handle)                # wrong handle, or Codeforces didn't answer
@@ -463,13 +539,60 @@ def split_list(text):
     return [item.strip() for item in (text or '').split(',') if item.strip()]
  
  
-def is_trainer(params):
-    """True if the request has the right secret key (saved in AWS as TRAINER_KEY)."""
-    secret = os.environ.get('TRAINER_KEY', '')
-    given = params.get('key') or ''
+def has_secret(name, given):
+    """True if `given` matches the secret saved in AWS under `name` (TRAINER_KEY or JOIN_CODE)."""
+    secret = os.environ.get(name, '')
     if not secret:
-        return False                             # no key set in AWS -> nobody gets in
-    return hmac.compare_digest(given.encode(), secret.encode())   # a safe way to do given == secret
+        return False                             # not set in AWS -> nobody gets in
+    return hmac.compare_digest(str(given or '').encode(), secret.encode())   # a safe way to do ==
+ 
+ 
+def get_params(event):
+    """The request details, from the link (GET), the message body (POST) or the Lambda test button."""
+    if 'requestContext' not in event:
+        return event.get('queryStringParameters') or event
+    params = dict(event.get('queryStringParameters') or {})
+    body = event.get('body') or ''
+    try:
+        if event.get('isBase64Encoded'):
+            body = base64.b64decode(body).decode()
+        sent = json.loads(body) if body else {}
+        if isinstance(sent, dict):
+            params.update({key: str(value) for key, value in sent.items()})
+    except ValueError:
+        pass                                     # not a message we understand -> ignore it
+    return params
+ 
+ 
+def handle_join(params):
+    """A student adds themselves with the club's join code."""
+    handle = (params.get('handle') or '').strip()
+    if not handle:
+        return respond(400, {'error': 'Please give a handle'})
+    if not has_secret('JOIN_CODE', (params.get('code') or '').strip()):
+        return respond(403, {'error': 'That club code is wrong. Ask your trainer for it.'})
+    if len(get_students()) >= MAX_STUDENTS:
+        return respond(400, {'error': 'The student list is full. Tell your trainer.'})
+    report = build_student_report(handle, MAX_AGE)   # also checks that the user exists
+    if report is None:
+        return respond(404, {'error': f'User {handle} not found (or Codeforces could not be reached)'})
+    add_student(report['handle'])
+    return respond(200, {'joined': report['handle']})
+ 
+ 
+def handle_add(params):
+    """The trainer adds one or more students."""
+    wanted = list(dict.fromkeys(split_list(params.get('handles'))))   # without repeats
+    if not wanted:
+        return respond(400, {'error': 'Please give at least one username'})
+    if len(get_students()) + len(wanted) > MAX_STUDENTS:
+        return respond(400, {'error': f'The list can hold {MAX_STUDENTS} students.'})
+    found, not_found = find_users(wanted)
+    if found is None:
+        return respond(502, {'error': 'Codeforces could not be reached. Try again in a minute.'})
+    for name in found:
+        add_student(name)
+    return respond(200, {'added': found, 'not_found': not_found, 'students': get_students()})
  
  
 def lambda_handler(event, context):
@@ -478,13 +601,25 @@ def lambda_handler(event, context):
     if event.get('action') == 'daily_update' and 'requestContext' not in event:
         return run_daily_update()
  
-    # From a web link the details arrive in 'queryStringParameters';
-    # from the Lambda test button they are the event itself.
-    params = event.get('queryStringParameters') or event
+    params = get_params(event)
     action = params.get('action', 'student')
  
-    if action in TRAINER_ACTIONS and not is_trainer(params):
+    if action in TRAINER_ACTIONS and not has_secret('TRAINER_KEY', params.get('key')):
         return respond(403, {'error': 'This is for the trainer only'})
+    if action in CHANGE_ACTIONS and 'requestContext' in event:
+        # Changes must be sent as POST, so opening or previewing a link can't change the list
+        if event['requestContext'].get('http', {}).get('method') != 'POST':
+            return respond(405, {'error': 'Please use the page to change the student list'})
+ 
+    if action == 'join':
+        return handle_join(params)
+    if action == 'students':
+        return respond(200, {'students': get_students()})
+    if action == 'add_students':
+        return handle_add(params)
+    if action == 'remove_student':
+        remove_student((params.get('handle') or '').strip())
+        return respond(200, {'students': get_students()})
  
     if action == 'student':
         handle = (params.get('handle') or '').strip()
@@ -494,7 +629,7 @@ def lambda_handler(event, context):
         report = build_student_report(handle, max_age)
         if report is None:
             return respond(404, {'error': f'User {handle} not found (or Codeforces could not be reached)'})
-        return respond(200, report)
+        return respond(200, {**report, 'joined': is_student(report['handle'])})
  
     if action == 'progress':
         handle = (params.get('handle') or '').strip()
@@ -505,17 +640,15 @@ def lambda_handler(event, context):
             return respond(404, {'error': f'Nothing saved for {handle} yet. Open their report first.'})
         return respond(200, progress)
  
-    # No handles in the request -> use the whole STUDENTS list
-    handles = split_list(params.get('handles') or os.environ.get('STUDENTS'))
-    if not handles:
-        return respond(400, {'error': 'Please give student handles, e.g. ?handles=tourist,Petr'})
+    # No handles in the request -> use the whole student list
+    handles = split_list(params.get('handles')) or get_students()
  
     if action == 'leaderboard':
         return respond(200, build_leaderboard(handles))
     if action == 'group_topics':
         return respond(200, build_group_topics(handles))
     if action == 'homework':
-        problems = split_list(params.get('problems'))
+        problems = split_list((params.get('problems') or '').replace(' ', ','))
         if not problems:
             return respond(400, {'error': 'Please give problems, e.g. ?problems=4A,1A'})
         return respond(200, build_homework(handles, problems))
