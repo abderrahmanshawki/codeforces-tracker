@@ -32,8 +32,10 @@ CORE_TOPICS = ['implementation', 'math', 'greedy', 'brute force',
                'number theory', 'binary search', 'two pointers',
                'dp', 'graphs', 'dfs and similar', 'trees',
                'data structures']
-TRAINER_ACTIONS = ['homework', 'group_topics', 'students', 'add_students', 'remove_student']
-CHANGE_ACTIONS = ['join', 'add_students', 'remove_student']   # these change the student list
+TRAINER_ACTIONS = ['homework', 'group_topics', 'trainer_home', 'add_students', 'remove_student',
+                   'assign_homework', 'remove_homework']
+CHANGE_ACTIONS = ['join', 'add_students', 'remove_student',    # these change something that is saved
+                  'assign_homework', 'remove_homework']
  
 TABLE_NAME = 'codeforces-snapshots'
 JORDAN_TIME = timezone(timedelta(hours=3))
@@ -43,11 +45,15 @@ DAILY_AGE = 60 * 60              # the daily update skips students updated in th
 HOMEWORK_AGE = 10 * 60           # homework looks again if a problem is missing after 10 minutes
 WEB_SECONDS = 18                 # stop asking Codeforces after this, so the link can answer in time
 MAX_STUDENTS = 200               # the nightly update needs about 5 seconds per student
-STUDENT_LIST = '#students'       # where the list is kept in the table ('#' can't be in a username)
+STUDENT_LIST = '#students'       # where the lists are kept in the table ('#' can't be in a username)
+HOMEWORK_LIST = '#homework'
+MAX_HOMEWORK = 50                # how many homeworks can be saved at once
+MAX_PROBLEMS = 20                # how many problems one homework can have
 HISTORY_DAYS = 90                # how many saved days the progress report shows
  
 table = boto3.resource('dynamodb', region_name='eu-north-1').Table(TABLE_NAME)
 topic_cache = {}                 # problem lists already downloaded, so we don't ask again
+problem_names = {}               # every Codeforces problem: ID -> its name and difficulty
 last_request_time = 0            # when the last Codeforces request finished
  
  
@@ -258,7 +264,7 @@ def get_group_snapshots(handles, problems=()):
 # ---------------------------------------------------------------
 def get_students():
     """Everyone on the list, as usernames in alphabetical order."""
-    students = [item['name'] for item in read_student_list()]
+    students = [item['name'] for item in read_list(STUDENT_LIST)]
     if not students:                             # first time: copy the old STUDENTS setting
         students = split_list(os.environ.get('STUDENTS'))
         for name in students:
@@ -266,11 +272,11 @@ def get_students():
     return sorted(students, key=str.lower)
  
  
-def read_student_list():
+def read_list(list_name):
     try:
-        return table.query(KeyConditionExpression=Key('handle').eq(STUDENT_LIST))['Items']
+        return table.query(KeyConditionExpression=Key('handle').eq(list_name))['Items']
     except (ClientError, BotoCoreError) as error:
-        print('Could not load the student list:', error)
+        print('Could not load', list_name, error)
         return []
  
  
@@ -284,6 +290,54 @@ def remove_student(name):
  
 def is_student(name):
     return name.lower() in [student.lower() for student in get_students()]
+ 
+ 
+# ---------------------------------------------------------------
+# Assigned homework (kept in the same table)
+# ---------------------------------------------------------------
+def get_homework():
+    """Every assigned homework, newest first."""
+    homework = []
+    for item in read_list(HOMEWORK_LIST):
+        homework.append({'id': item['date'], 'title': item['title'], 'due': item['due'],
+                         'problems': json.loads(item['problems'])})
+    return sorted(homework, key=lambda h: h['id'], reverse=True)
+ 
+ 
+def get_student_homework(handle):
+    """The homework with a solved mark on each problem, using the student's saved results."""
+    saved = load_snapshots(handle, 1)
+    solved = saved[0].get('solved', '').split() if saved else []
+    homework = get_homework()
+    for item in homework:
+        for problem in item['problems']:
+            problem['solved'] = problem['id'] in solved
+    return homework
+ 
+ 
+def read_problem_ids(text):
+    """'4a, https://codeforces.com/contest/71/problem/A' -> ['4A', '71A']"""
+    ids = []
+    for word in re.split(r'[\s,;]+', text or ''):
+        link = re.search(r'(?:problemset/problem/(\d+)/(\w+)|contest/(\d+)/problem/(\w+))', word)
+        if link:
+            word = ''.join(part for part in link.groups() if part)
+        if word and word.upper() not in ids:
+            ids.append(word.upper())
+    return ids
+ 
+ 
+def look_up_problems(ids):
+    """Finds the names of the problems. Returns (problems, not found), or (None, []) on failure."""
+    if not all(problem_id in problem_names for problem_id in ids):
+        result = fetch('problemset.problems', {})    # the list of every problem
+        if result is None:
+            return None, []
+        for problem in result['problems']:
+            problem_names[make_problem_id(problem)] = {
+                'name': problem['name'], 'rating': problem.get('rating'), 'link': make_problem_link(problem)}
+    found = [{'id': problem_id, **problem_names[problem_id]} for problem_id in ids if problem_id in problem_names]
+    return found, [problem_id for problem_id in ids if problem_id not in problem_names]
  
  
 # ---------------------------------------------------------------
@@ -595,6 +649,30 @@ def handle_add(params):
     return respond(200, {'added': found, 'not_found': not_found, 'students': get_students()})
  
  
+def handle_assign(params):
+    """The trainer assigns a new homework."""
+    ids = read_problem_ids(params.get('problems'))
+    if not ids:
+        return respond(400, {'error': 'Please give at least one problem, like 4A'})
+    if len(ids) > MAX_PROBLEMS:
+        return respond(400, {'error': f'One homework can have up to {MAX_PROBLEMS} problems.'})
+    due = (params.get('due') or '').strip()
+    if due and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', due):
+        return respond(400, {'error': 'Please give the due date like 2027-01-15'})
+    if len(get_homework()) >= MAX_HOMEWORK:
+        return respond(400, {'error': 'Too many homeworks are saved. Remove an old one first.'})
+    problems, not_found = look_up_problems(ids)
+    if problems is None:
+        return respond(502, {'error': 'Codeforces could not be reached. Try again in a minute.'})
+    if not_found:                                # save nothing, so the trainer can fix the typo
+        return respond(400, {'error': 'Not found on Codeforces: ' + ', '.join(not_found) + '. Nothing was assigned.'})
+    now = datetime.now(JORDAN_TIME)
+    title = (params.get('title') or '').strip()[:80] or 'Homework ' + now.strftime('%d/%m/%Y')
+    table.put_item(Item={'handle': HOMEWORK_LIST, 'date': now.strftime('%Y-%m-%d %H:%M:%S.%f'),
+                         'title': title, 'due': due, 'problems': json.dumps(problems)})
+    return respond(200, {'homework': get_homework()})
+ 
+ 
 def lambda_handler(event, context):
     """AWS calls this function. The request details are in `event`."""
     # Web requests always have a 'requestContext', so the link can't start the daily update.
@@ -607,14 +685,19 @@ def lambda_handler(event, context):
     if action in TRAINER_ACTIONS and not has_secret('TRAINER_KEY', params.get('key')):
         return respond(403, {'error': 'This is for the trainer only'})
     if action in CHANGE_ACTIONS and 'requestContext' in event:
-        # Changes must be sent as POST, so opening or previewing a link can't change the list
+        # Changes must be sent as POST, so opening or previewing a link can't change anything
         if event['requestContext'].get('http', {}).get('method') != 'POST':
-            return respond(405, {'error': 'Please use the page to change the student list'})
+            return respond(405, {'error': 'Please use the page to make changes'})
  
     if action == 'join':
         return handle_join(params)
-    if action == 'students':
-        return respond(200, {'students': get_students()})
+    if action == 'trainer_home':
+        return respond(200, {'students': get_students(), 'homework': get_homework()})
+    if action == 'assign_homework':
+        return handle_assign(params)
+    if action == 'remove_homework':
+        table.delete_item(Key={'handle': HOMEWORK_LIST, 'date': params.get('id') or 'none'})
+        return respond(200, {'homework': get_homework()})
     if action == 'add_students':
         return handle_add(params)
     if action == 'remove_student':
@@ -629,7 +712,9 @@ def lambda_handler(event, context):
         report = build_student_report(handle, max_age)
         if report is None:
             return respond(404, {'error': f'User {handle} not found (or Codeforces could not be reached)'})
-        return respond(200, {**report, 'joined': is_student(report['handle'])})
+        joined = is_student(report['handle'])
+        homework = get_student_homework(report['handle']) if joined else []   # for club members
+        return respond(200, {**report, 'joined': joined, 'homework': homework})
  
     if action == 'progress':
         handle = (params.get('handle') or '').strip()

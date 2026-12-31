@@ -10,12 +10,12 @@
   :root {
     color-scheme: light dark;
     --page: #f9f9f9; --card: #ffffff; --text: #191919; --muted: #666666;
-    --line: #e7e7e7; --axis: #c2c2c2; --blue: #257de0; --button: #1b64be; --link: #1b64be; --own: #eaf3fe;
+    --line: #e7e7e7; --axis: #c2c2c2; --blue: #257de0; --button: #1b64be; --link: #1b64be; --own: #eaf3fe; --good: #006c10;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --page: #0b0b0b; --card: #191919; --text: #efefef; --muted: #9c9c9c;
-      --line: #303030; --axis: #474747; --blue: #338ced; --button: #1b64be; --link: #84b9f3; --own: #14273d;
+      --line: #303030; --axis: #474747; --blue: #338ced; --button: #1b64be; --link: #84b9f3; --own: #14273d; --good: #53c556;
     }
   }
   * { box-sizing: border-box; }
@@ -50,7 +50,7 @@
   .numbers b { display: block; font-size: 24px; line-height: 1.3; }
  
   .problem { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding: 12px 0; border-top: 1px solid var(--line); }
-  .problem:first-child { border-top: 0; }
+  .problem:first-child, .muted + .problem { border-top: 0; }
   .problem a { font-weight: 600; overflow-wrap: anywhere; }
   .problem span { white-space: nowrap; }
  
@@ -80,6 +80,23 @@
                  text-align: left; white-space: normal; overflow-wrap: anywhere; }
   .updated { margin-top: 8px; }
   .text-button { background: none; border: 0; padding: 0; font: inherit; color: var(--link); text-decoration: underline; cursor: pointer; }
+  textarea { width: 100%; font: inherit; padding: 10px 12px; border: 1px solid var(--axis); border-radius: 8px;
+             background: var(--card); color: var(--text); resize: vertical; }
+  label { display: block; }
+  .card form, .card label { margin-top: 12px; }
+  .card label + form { margin-top: 6px; }
+  .stack { display: block; }
+  .stack .main-button { margin-top: 12px; }
+  .stack input { display: block; width: 100%; margin-top: 6px; }
+  .stack .two { gap: 0 16px; }
+  .stack textarea { margin-top: 6px; }
+  .done { color: var(--good); font-weight: 600; }
+  .actions { display: flex; align-items: center; gap: 20px; margin-top: 12px; }
+  .students { list-style: none; margin: 8px 0 0; padding: 0; max-height: 320px; overflow-y: auto; }
+  .students li { display: flex; justify-content: space-between; gap: 16px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .students li:first-child { border-top: 0; }
+  .students span { overflow-wrap: anywhere; }
+  .top-line { display: flex; justify-content: space-between; gap: 16px; }
   details { margin-top: 12px; } summary { cursor: pointer; color: var(--muted); font-size: 14px; }
  
   @media (max-width: 600px) {
@@ -99,6 +116,7 @@
   <nav role="tablist">
     <button role="tab" id="tab-report" aria-controls="page-report" aria-selected="true">My report</button>
     <button role="tab" id="tab-board" aria-controls="page-board" aria-selected="false">Leaderboard</button>
+    <button role="tab" id="tab-trainer" aria-controls="page-trainer" aria-selected="false">Trainer</button>
   </nav>
  
   <section id="page-report" role="tabpanel" aria-labelledby="tab-report">
@@ -115,6 +133,56 @@
     <p class="message" id="board-message" role="status"></p>
     <div id="board"></div>
   </section>
+ 
+  <section id="page-trainer" role="tabpanel" aria-labelledby="tab-trainer" hidden>
+    <div id="trainer-locked">
+      <label for="key">Trainer key</label>
+      <form id="key-form">
+        <input id="key" type="password" autocomplete="current-password" required>
+        <button class="main-button" id="open">Open</button>
+      </form>
+    </div>
+    <p class="message" id="trainer-message" role="status"></p>
+ 
+    <div id="trainer-open" hidden>
+      <div class="top-line"><p class="muted">You're signed in as a trainer.</p><button class="text-button" id="sign-out">Sign out</button></div>
+ 
+      <div class="card">
+        <h2>Assign homework</h2>
+        <p class="muted">Everyone in the club sees it on their report, with links to the problems.</p>
+        <form id="assign-form" class="stack">
+          <label for="hw-problems">Problems: numbers like 4A, or Codeforces links</label>
+          <textarea id="hw-problems" rows="2" spellcheck="false" placeholder="4A, 71A" required></textarea>
+          <div class="two">
+            <div><label for="hw-title">Title (optional)</label><input id="hw-title" maxlength="80" autocomplete="off"></div>
+            <div><label for="hw-due">Due date (optional)</label><input id="hw-due" type="date"></div>
+          </div>
+          <button class="main-button">Assign</button>
+        </form>
+        <p class="message muted" id="assign-message" role="status"></p>
+      </div>
+      <div id="homework"></div>
+ 
+      <div class="card">
+        <h2>Weakest topics in the group</h2>
+        <p class="muted">Number of students with fewer than 10 solved problems in each topic.</p>
+        <button class="main-button" id="show-topics" style="margin-top:12px">Show topics</button>
+        <p class="message muted" id="topics-message" role="status"></p>
+        <div id="topics"></div>
+      </div>
+ 
+      <div class="card">
+        <h2 id="students-title">Students</h2>
+        <label for="new-students">Add students: Codeforces usernames, separated by commas or new lines</label>
+        <form id="add-form" class="stack">
+          <textarea id="new-students" rows="2" spellcheck="false" autocapitalize="none" required></textarea>
+          <button class="main-button">Add students</button>
+        </form>
+        <p class="message muted" id="students-message" role="status"></p>
+        <ul class="students" id="students"></ul>
+      </div>
+    </div>
+  </section>
 </main>
  
 <!-- ============ THE BEHAVIOUR (JavaScript) ============ -->
@@ -125,21 +193,25 @@ const $ = id => document.getElementById(id);      // short way to find something
 // ---------- Asking AWS for data ----------
 const wait = ms => new Promise(done => setTimeout(done, ms));
  
-async function askApi(params, triesLeft = 4) {
+// Reading data uses GET. Joining and trainer requests use POST, which keeps the key and the code out of the address.
+async function askApi(params, { post = false, triesLeft = 4 } = {}) {
   let response, data;
   try {
-    response = await fetch(API + '?' + new URLSearchParams(params), { signal: AbortSignal.timeout(35000) });
+    const signal = AbortSignal.timeout(35000);
+    response = post ? await fetch(API, { method: 'POST', body: JSON.stringify(params), signal })
+                    : await fetch(API + '?' + new URLSearchParams(params), { signal });
   } catch {
     throw new Error("Couldn't reach the tracker. Check your internet connection and try again.");
   }
   if (response.status === 429 && triesLeft > 1) {  // too busy: wait 1 to 3 seconds and try again
     await wait(1000 + Math.random() * 2000);
-    return askApi(params, triesLeft - 1);
+    return askApi(params, { post, triesLeft: triesLeft - 1 });
   }
   try { data = await response.json(); } catch { data = {}; }
   if (response.ok) return data;
   if (response.status === 404) throw new Error("No results for that username. Check the spelling. If it's right, Codeforces may be down, so try again in a minute.");
   if (response.status === 429) throw new Error('Too many people are using the tracker right now. Try again in a few seconds.');
+  if (response.status === 502) throw new Error("Codeforces isn't answering. Try again in a minute.");
   if (response.status >= 500) throw new Error('This took too long. Wait a minute and try again.');
   throw new Error(data.error || 'Something went wrong. Try again.');
 }
@@ -157,8 +229,23 @@ function card(title, note, ...children) {
   box.append(...children);
   return box;
 }
+// One problem: its link on the left, something about it on the right
+function problemLine(p, right) {
+  return make('div', { className: 'problem' }, make('a', { href: p.link, target: '_blank', rel: 'noopener' }, `${p.id} ${p.name}`), right);
+}
+const longDate = text => new Date(text + 'T00:00:00Z').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
+function dueText(due) {
+  if (!due) return '';
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Amman' });   // like 2026-12-31
+  return (due < today ? 'Was due ' : 'Due ') + longDate(due);
+}
 function number(value, label) {
   return make('div', {}, make('b', {}, String(value)), make('span', { className: 'muted' }, label));
+}
+// "2 students are still loading." or nothing
+function waitingNote(waiting) {
+  if (!waiting.length) return '';
+  return `${waiting.length === 1 ? '1 student is' : waiting.length + ' students are'} still loading. Open this again in a minute to see everyone.`;
 }
 const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
  
@@ -246,14 +333,18 @@ function drawReport(r) {
   const rec = r.recommendations;
   const problems = make('div');
   for (const p of rec.problems) {
-    const link = make('a', { href: p.link, target: '_blank', rel: 'noopener' }, `${p.id} ${p.name}`);
-    problems.append(make('div', { className: 'problem' }, link, make('span', { className: 'muted' }, `difficulty ${p.rating}`)));
+    problems.append(problemLine(p, make('span', { className: 'muted' }, `difficulty ${p.rating}`)));
   }
   if (!rec.problems.length) {
     problems.append(make('p', { className: 'muted' }, rec.could_not_reach_codeforces
       ? "Codeforces didn't send the problem list. Show the report again in a minute."
       : "You've solved every problem in this range."));
   }
+  const homework = (r.homework || []).map(h => {
+    const left = h.problems.filter(p => !p.solved).length;
+    return card(/^homework/i.test(h.title) ? h.title : 'Homework: ' + h.title, [dueText(h.due), left ? `${left} of ${h.problems.length} left` : 'All solved'].filter(Boolean).join('. ') + '.',
+      ...h.problems.map(p => problemLine(p, make('span', { className: p.solved ? 'done' : 'muted' }, p.solved ? '✓ Solved' : 'Not solved yet'))));
+  });
   const range = rec.min_difficulty === rec.max_difficulty ? rec.min_difficulty : `${rec.min_difficulty} to ${rec.max_difficulty}`;
   const rated = r.rating !== 'unrated';
  
@@ -263,17 +354,43 @@ function drawReport(r) {
       rated ? make('p', {}, make('strong', {}, String(r.rating)), make('span', { className: 'muted' }, ` rating, best ${r.max_rating}`)) : ''),
     make('p', { className: 'muted updated' }, `Updated ${r.updated}, Jordan time. `,
       make('button', { className: 'text-button', onclick: () => showReport(r.handle, true) }, 'Refresh')),
+    ...homework,
     make('div', { className: 'card' }, make('h2', {}, 'Practise next'),
       make('p', { className: 'muted' }, `Topic: ${rec.topic}. Difficulty: ${range}.`), problems),
     make('div', { className: 'card numbers' },
       number(r.problems_solved, 'problems solved'), number(r.solved_last_week, 'in the last 7 days'),
       number(r.solved_last_month, 'in the last 30 days'), number(r.strongest_topics[0]?.topic || 'None yet', 'strongest topic')),
-    make('div', { id: 'progress' }));
+    make('div', { id: 'progress' }),
+    r.joined ? '' : joinCard(r.handle));
  
   if (!r.problems_solved) return;
   const topics = make('div', { className: 'two' }, card('Most solved topics', '', ...topicBars(r.strongest_topics)));
   if (r.weakest_topics.some(t => !t.topic.startsWith('*'))) topics.append(card('Least solved topics', '', ...topicBars(r.weakest_topics)));
   $('report').append(topics, card('Solved by difficulty', 'Number of problems solved at each difficulty', ...difficultyChart(r.solved_by_difficulty)));
+}
+ 
+function joinCard(handle) {
+  const code = make('input', { id: 'code', autocomplete: 'off', required: true });
+  const button = make('button', { className: 'main-button' }, 'Join');
+  const message = make('p', { className: 'message muted' });
+  message.setAttribute('role', 'status');
+  const form = make('form', {}, code, button);
+  const box = card('Join the club', "You'll see your homework here and appear on the leaderboard. Your username and the number of problems you solve will be visible to anyone who opens this page. Your trainer can remove you at any time.",
+    make('label', { htmlFor: 'code' }, 'Club code from your trainer'), form, message);
+  form.onsubmit = async event => {
+    event.preventDefault();
+    button.disabled = true;
+    message.textContent = 'Joining.';
+    try {
+      await askApi({ action: 'join', handle, code: code.value }, { post: true });
+      await showReport(handle);                   // show it again, now with the homework
+      if (!$('report-message').textContent) $('report-message').textContent = "You've joined the club. Your numbers will be updated every night.";
+    } catch (error) {
+      message.textContent = error.message;
+      button.disabled = false;
+    }
+  };
+  return box;
 }
  
 function drawProgress(p) {
@@ -312,7 +429,7 @@ async function showBoard() {
   $('board').replaceChildren();
   $('board-message').textContent = 'Loading the leaderboard.';
   try {
-    const { leaderboard } = await askApi({ action: 'leaderboard' });
+    const { leaderboard, waiting } = await askApi({ action: 'leaderboard' });
     const own = $('handle').value.trim().toLowerCase();
     const body = make('tbody');
     for (const row of leaderboard) {
@@ -324,21 +441,157 @@ async function showBoard() {
     const oldest = leaderboard.map(row => row.updated).sort()[0];
     $('board').replaceChildren(card('Problems solved', oldest ? `Ranked by the last 7 days. Updated ${oldest}, Jordan time.` : 'No students yet.',
       make('div', { className: 'scroll' }, make('table', {}, make('thead', {}, head), body))));
-    $('board-message').textContent = '';
+    $('board-message').textContent = waitingNote(waiting);
   } catch (error) {
     $('board-message').textContent = error.message;
   }
 }
  
+// ---------- The trainer section ----------
+let trainerKey = '';                              // kept only while this browser tab is open
+const askTrainer = params => askApi({ ...params, key: trainerKey }, { post: true });
+ 
+async function openTrainer(key) {
+  trainerKey = key;
+  $('open').disabled = true;
+  $('trainer-message').textContent = 'Checking the key.';
+  try {
+    const { students, homework } = await askTrainer({ action: 'trainer_home' });
+    try { sessionStorage.setItem('key', key); } catch {}
+    $('key').value = '';
+    $('trainer-locked').hidden = true;
+    $('trainer-open').hidden = false;
+    $('trainer-message').textContent = '';
+    drawStudents(students);
+    drawHomework(homework);
+  } catch (error) {
+    trainerKey = '';
+    try { sessionStorage.removeItem('key'); } catch {}
+    $('trainer-message').textContent = error.message.includes('trainer only') ? 'That key is wrong. Check it and try again.' : error.message;
+  } finally {
+    $('open').disabled = false;
+  }
+}
+ 
+function signOut() {
+  trainerKey = '';
+  try { sessionStorage.removeItem('key'); } catch {}
+  for (const id of ['homework', 'topics', 'students']) $(id).replaceChildren();
+  for (const id of ['assign-message', 'topics-message', 'students-message']) $(id).textContent = '';
+  $('trainer-open').hidden = true;
+  $('trainer-locked').hidden = false;
+}
+ 
+// Runs one trainer tool: turns its button off, shows a message, and shows any error
+async function runTool(message, button, busyText, work) {
+  if (typeof message === 'string') message = $(message + '-message');
+  button.disabled = true;
+  message.textContent = busyText;
+  try { message.textContent = await work() || ''; }
+  catch (error) { message.textContent = error.message; }
+  finally { button.disabled = false; }
+}
+ 
+// A Remove button that needs a second click, so nothing is removed by accident
+function removeButton(name, work) {
+  const button = make('button', { className: 'text-button' }, 'Remove');
+  button.ariaLabel = 'Remove ' + name;
+  let sure = false;
+  const show = (value, text) => { sure = value; button.textContent = text; button.ariaLabel = `${text} (${name})`; };
+  button.onclick = () => { if (sure) work(button); else show(true, 'Click again to remove'); };
+  button.onblur = () => show(false, 'Remove');
+  return button;
+}
+ 
+function drawStudents(students) {
+  $('students-title').textContent = `Students (${students.length})`;
+  $('students').replaceChildren(...students.map(name => make('li', {}, make('span', {}, name),
+    removeButton(name, button => runTool('students', button, `Removing ${name}.`, async () => {
+      drawStudents((await askTrainer({ action: 'remove_student', handle: name })).students);
+      return `Removed ${name}.`;
+    })))));
+}
+ 
+function drawHomework(list) {
+  $('homework').replaceChildren(...list.map(h => {
+    const result = make('div', { className: 'scroll' }), message = make('p', { className: 'message muted' });
+    message.setAttribute('role', 'status');
+    const check = make('button', { className: 'main-button' }, 'Check who solved it');
+    check.onclick = () => runTool(message, check, 'Checking. This can take up to 30 seconds.', async () => {
+      const data = await askTrainer({ action: 'homework', problems: h.problems.map(p => p.id).join(',') });
+      if (!data.students.length && !data.waiting.length) return 'Add some students first.';
+      result.replaceChildren(solvedTable(h, data.students));
+      const all = data.students.filter(s => s.total === h.problems.length).length;
+      return `${all} of ${plural(data.students.length, 'student')} solved everything. ${waitingNote(data.waiting)}`;
+    });
+    const remove = removeButton(h.title, button => runTool(message, button, 'Removing.', async () => {
+      drawHomework((await askTrainer({ action: 'remove_homework', id: h.id })).homework);
+    }));
+    return card(h.title, [dueText(h.due), plural(h.problems.length, 'problem')].filter(Boolean).join('. ') + '.',
+      ...h.problems.map(p => problemLine(p, make('span', { className: 'muted' }, p.rating ? `difficulty ${p.rating}` : 'no difficulty yet'))),
+      make('div', { className: 'actions' }, check, remove), message, result);
+  }));
+}
+ 
+function solvedTable(h, students) {
+  const head = make('tr', {}, ...['Solved', 'Student', ...h.problems.map(p => p.id)].map(t => make('th', { scope: 'col' }, t)));
+  const body = make('tbody', {}, ...students.map(s => make('tr', { title: `Updated ${s.updated}` },
+    make('td', {}, `${s.total}/${h.problems.length}`), make('td', {}, s.handle),
+    ...h.problems.map(p => make('td', { className: s.solved[p.id] ? 'done' : 'muted', ariaLabel: s.solved[p.id] ? 'solved' : 'not solved' }, s.solved[p.id] ? '✓' : '–')))));
+  return make('table', {}, make('thead', {}, head), body);
+}
+ 
+function drawTopics({ students_found, weak_topics }) {
+  $('topics').replaceChildren(...weak_topics.map(t => {
+    const bar = make('div', { className: 'bar' });
+    bar.style.width = (students_found ? t.weak_students / students_found * 100 : 0) + '%';
+    return make('div', { className: 'bar-row' }, make('span', {}, t.topic), make('div', {}, bar), make('span', {}, String(t.weak_students)));
+  }));
+}
+ 
+$('key-form').onsubmit = event => { event.preventDefault(); openTrainer($('key').value.trim()); };
+$('sign-out').onclick = signOut;
+$('assign-form').onsubmit = event => {
+  event.preventDefault();
+  runTool('assign', event.submitter || event.target.querySelector('button'), 'Looking up the problems on Codeforces.', async () => {
+    const { homework } = await askTrainer({ action: 'assign_homework', problems: $('hw-problems').value, title: $('hw-title').value, due: $('hw-due').value });
+    drawHomework(homework);
+    event.target.reset();
+    return 'Assigned. Students will see it the next time they open their report.';
+  });
+};
+$('show-topics').onclick = event => runTool('topics', event.target, 'Loading.', async () => {
+  const result = await askTrainer({ action: 'group_topics' });
+  if (!result.students_found && !result.waiting.length) return 'Add some students first.';
+  drawTopics(result);
+  return waitingNote(result.waiting) || `Out of ${plural(result.students_found, 'student')}.`;
+});
+$('add-form').onsubmit = event => {
+  event.preventDefault();
+  const handles = $('new-students').value.split(/[\s,;]+/).filter(Boolean).join(',');
+  runTool('students', event.submitter || event.target.querySelector('button'), 'Checking the usernames on Codeforces.', async () => {
+    const result = await askTrainer({ action: 'add_students', handles });
+    drawStudents(result.students);
+    $('new-students').value = result.not_found.join(', ');
+    return `Added ${plural(result.added.length, 'student')}.` + (result.not_found.length ? ` Not found: ${result.not_found.join(', ')}.` : '');
+  });
+};
+ 
 // ---------- Tabs and start ----------
 function openTab(name) {
-  for (const tab of ['report', 'board']) {
+  for (const tab of ['report', 'board', 'trainer']) {
     $('page-' + tab).hidden = tab !== name;
     $('tab-' + tab).setAttribute('aria-selected', tab === name);
   }
 }
 $('tab-report').onclick = () => openTab('report');
 $('tab-board').onclick = () => { openTab('board'); showBoard(); };
+$('tab-trainer').onclick = () => {
+  openTab('trainer');
+  let saved = '';
+  try { saved = sessionStorage.getItem('key') || ''; } catch {}
+  if (saved && !trainerKey) openTrainer(saved);
+};
 $('form').onsubmit = event => {
   event.preventDefault();                         // stop the browser from reloading the page
   const handle = $('handle').value.trim();
