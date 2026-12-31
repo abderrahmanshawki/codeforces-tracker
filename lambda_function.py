@@ -20,6 +20,7 @@ MONTH = 30 * 24 * 60 * 60        # seconds in 30 days
 UNRATED = 9999                   # stand-in rating for problems with no difficulty
 MIN_SOLVED = 10                  # solves needed in a topic before moving to a new one
 WAIT_SECONDS = 2                 # pause between Codeforces requests (rate limit)
+MAX_TRIES = 3                    # tries when Codeforces says we are asking too fast
 HOW_MANY = 3                     # how many problems to recommend
 NEW_TOPIC_DROP = 300             # how much easier to start a brand-new topic
 COMFORT_SOLVED = 5               # solves in a topic before going above the user's rating
@@ -34,17 +35,20 @@ TRAINER_ACTIONS = ['homework', 'group_topics']   # only the trainer can use thes
 TABLE_NAME = 'codeforces-snapshots'
 JORDAN_TIME = timezone(timedelta(hours=3))
 MAX_AGE = 25 * 60 * 60           # reuse saved results for up to 25 hours (a day + a little extra)
+REFRESH_AGE = 5 * 60             # the Refresh button fetches again only after 5 minutes
+DAILY_AGE = 60 * 60              # the daily update skips students updated in the last hour
 HISTORY_DAYS = 90                # how many saved days the progress report shows
  
 table = boto3.resource('dynamodb', region_name='eu-north-1').Table(TABLE_NAME)
+topic_cache = {}                 # problem lists already downloaded, so we don't ask again
 last_request_time = 0            # when the last Codeforces request finished
  
  
 # ---------------------------------------------------------------
 # Talking to Codeforces
 # ---------------------------------------------------------------
-def fetch(method, params):
-    """Ask Codeforces for data. Returns the 'result' part, or None if anything failed."""
+def fetch_once(method, params):
+    """One request to Codeforces. Returns its whole reply, or {} if there was no usable reply."""
     global last_request_time
     wait = WAIT_SECONDS - (time.time() - last_request_time)
     if wait > 0:
@@ -54,21 +58,28 @@ def fetch(method, params):
     request = urllib.request.Request(url, headers={'User-Agent': 'codeforces-tracker'})
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
-            data = json.loads(response.read().decode())
+            return json.loads(response.read().decode())
     except urllib.error.HTTPError as error:
         # Codeforces answers "user not found" with an error code, but still sends JSON
         try:
-            data = json.loads(error.read().decode())
+            return json.loads(error.read().decode())
         except ValueError:
-            data = {}
+            return {}
     except (urllib.error.URLError, TimeoutError, ValueError):
-        data = {}                                # no internet, timeout, or a broken reply
+        return {}                                # no internet, timeout, or a broken reply
     finally:
         last_request_time = time.time()
  
-    if data.get('status') != 'OK':
-        return None
-    return data['result']
+ 
+def fetch(method, params):
+    """Ask Codeforces for data. Returns the 'result' part, or None if anything failed."""
+    for attempt in range(MAX_TRIES):
+        data = fetch_once(method, params)
+        if data.get('status') == 'OK':
+            return data['result']
+        if 'limit exceeded' not in data.get('comment', '').lower():
+            return None                          # a real error, so trying again won't help
+    return None
  
  
 def make_problem_id(problem):
@@ -137,7 +148,7 @@ def get_group_stats(handles):
 # ---------------------------------------------------------------
 # Saving and loading results (DynamoDB)
 # ---------------------------------------------------------------
-def save_snapshot(handle, stats, rating=None):
+def save_snapshot(handle, stats, rating=None, report=None):
     """Saves today's numbers for one student. A second save on the same day replaces the first."""
     solved, topics, difficulties, last_week, last_month = stats
     snapshot = {
@@ -151,6 +162,8 @@ def save_snapshot(handle, stats, rating=None):
     }
     if rating is not None:
         snapshot['rating'] = rating
+    if report is not None:
+        snapshot['report'] = json.dumps(report)  # the whole report, ready to send again
     try:
         table.put_item(Item=snapshot)
         saved = True
@@ -177,12 +190,16 @@ def load_snapshots(handle, how_many):
     return snapshots
  
  
+def is_fresh(snapshot, max_age):
+    return time.time() - snapshot['saved_at'] <= max_age
+ 
+ 
 def get_group_snapshots(handles):
     """Like get_group_stats, but uses saved results when they are fresh enough."""
     group = {}
     for handle in handles:
         saved = load_snapshots(handle, 1)
-        if saved and time.time() - saved[0]['saved_at'] <= MAX_AGE:
+        if saved and is_fresh(saved[0], MAX_AGE):
             group[handle] = saved[0]             # fast: no Codeforces request
             continue
         stats = analyze_submissions(handle)
@@ -236,9 +253,12 @@ def get_difficulty_range(user_rating, solved_in_topic):
  
 def recommend_problems(topic, min_dif, max_dif, solved):
     """Most-solved unsolved problems in the topic and range, or None if the request failed."""
-    result = fetch('problemset.problems', {'tags': topic})
-    if result is None:
-        return None
+    if topic not in topic_cache:
+        result = fetch('problemset.problems', {'tags': topic})
+        if result is None:
+            return None
+        topic_cache[topic] = result
+    result = topic_cache[topic]
  
     solved_counts = {}
     for stat in result['problemStatistics']:
@@ -263,8 +283,19 @@ def recommend_problems(topic, min_dif, max_dif, solved):
 # ---------------------------------------------------------------
 # Building the answers (these replace the print functions)
 # ---------------------------------------------------------------
-def build_student_report(handle):
-    """Everything the student report shows, as data. Returns None if the user wasn't found."""
+def build_student_report(handle, max_age):
+    """The saved report if it is fresh enough, otherwise a new one. None if the user wasn't found."""
+    saved = load_snapshots(handle, 1)
+    saved_report = None
+    if saved and 'report' in saved[0]:
+        saved_report = json.loads(saved[0]['report'])
+        if is_fresh(saved[0], max_age):
+            return saved_report                  # fast: no Codeforces request
+    return fetch_student_report(handle) or saved_report   # an old report is better than none
+ 
+ 
+def fetch_student_report(handle):
+    """Makes a new report from Codeforces and saves it. Returns None if the user wasn't found."""
     user = get_user_info(handle)
     if user is None:
         return None
@@ -272,7 +303,6 @@ def build_student_report(handle):
     if stats is None:
         return None
     solved, topics, difficulties, last_week, last_month = stats
-    snapshot, saved = save_snapshot(user['handle'], stats, user.get('rating'))
  
     sorted_topics = sorted(topics.items(), key=lambda t: t[1], reverse=True)
     strongest = sorted_topics[:5]
@@ -298,13 +328,13 @@ def build_student_report(handle):
             'link': make_problem_link(cand),
         })
  
-    return {
+    report = {
         'handle': user['handle'],
+        'updated': datetime.now(JORDAN_TIME).strftime('%Y-%m-%d %H:%M'),
         'rank': user.get('rank', 'unrated'),
         'rating': user.get('rating', 'unrated'),
         'max_rating': user.get('maxRating', 'unrated'),
         'problems_solved': len(solved),
-        'saved_today': saved,
         'solved_last_week': last_week,
         'solved_last_month': last_month,
         'strongest_topics': [{'topic': tag, 'count': count} for tag, count in strongest],
@@ -318,6 +348,9 @@ def build_student_report(handle):
             'could_not_reach_codeforces': recommendations is None,
         },
     }
+    # A report without recommendations isn't kept, so the next visit tries again
+    save_snapshot(user['handle'], stats, user.get('rating'), report if recommendations is not None else None)
+    return report
  
  
 def build_homework(handles, problems):
@@ -401,12 +434,13 @@ def run_daily_update():
     updated = []
     failed = []
     for handle in split_list(os.environ.get('STUDENTS')):
-        user = get_user_info(handle)
-        stats = analyze_submissions(handle) if user else None
-        if stats and save_snapshot(user['handle'], stats, user.get('rating'))[1]:
+        saved = load_snapshots(handle, 1)
+        if saved and is_fresh(saved[0], DAILY_AGE):
+            updated.append(handle)               # already done, e.g. if this run is a retry
+        elif fetch_student_report(handle):
             updated.append(handle)
         else:
-            failed.append(handle)                # wrong handle, or Codeforces/DynamoDB failed
+            failed.append(handle)                # wrong handle, or Codeforces didn't answer
     result = {'updated': updated, 'failed': failed}
     print('Daily update:', result)               # shows up in the function's logs
     return result
@@ -456,7 +490,8 @@ def lambda_handler(event, context):
         handle = (params.get('handle') or '').strip()
         if not handle:
             return respond(400, {'error': 'Please give a handle, e.g. ?handle=tourist'})
-        report = build_student_report(handle)
+        max_age = REFRESH_AGE if params.get('refresh') else MAX_AGE
+        report = build_student_report(handle, max_age)
         if report is None:
             return respond(404, {'error': f'User {handle} not found (or Codeforces could not be reached)'})
         return respond(200, report)
