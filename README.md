@@ -1,6 +1,7 @@
 # Codeforces Tracker
 
-A command-line tool that analyses Codeforces profiles and turns them into a training plan.
+A tool that analyses Codeforces profiles and turns them into a training plan.
+It runs as a command-line program and as a serverless web API on AWS.
 Students see their progress and get problems picked for their level, and trainers can check
 homework, rank a group and see which topics the whole group needs to practise.
 
@@ -19,6 +20,41 @@ Built to support competitive programming training sessions at a university ACM c
 - **Homework checker**: shows which student solved which assigned problem
 - **Group leaderboard**: ranks students by problems solved this week, then this month, and flags anyone inactive
 - **Group weak topics**: the core topics where the most students are still weak, to help plan the next session
+
+## Running on AWS
+
+```
+Web request ──> API Gateway ──┐
+                              ├──> Lambda (Python) ──> Codeforces API
+Every night ──> EventBridge ──┘         │
+                Scheduler               v
+                                     DynamoDB
+                                 (daily snapshots)
+```
+
+- **Lambda** runs `lambda_function.py` only when it is needed, so there is no server to manage.
+- **API Gateway** gives it a web address and limits how many requests are accepted per second.
+- **DynamoDB** stores one snapshot per student per day (partition key `handle`, sort key `date`), which makes progress over time possible.
+- **EventBridge Scheduler** refreshes every student's snapshot each night.
+
+**Requests** (added to the end of the API address):
+
+| Request | Result | Who |
+|---|---|---|
+| `?handle=tourist` | student report and recommendations | everyone |
+| `?action=progress&handle=tourist` | saved history and newly solved problems | everyone |
+| `?action=leaderboard` | group ranking | everyone |
+| `?action=homework&problems=4A,1A&key=...` | who solved which problem | trainer |
+| `?action=group_topics&key=...` | the group's weakest topics | trainer |
+
+**Design choices**
+- The leaderboard and group topics reuse saved snapshots up to 25 hours old. Fetching a whole group live takes over two seconds per student and could pass API Gateway's 30-second limit.
+- The trainer key and the student list are stored as Lambda environment variables, not in the code.
+- The function's role can only save to and read from its own DynamoDB table.
+- The nightly update can only be started by the timer, not from the web.
+- If DynamoDB is unavailable, reports still work and the error is logged.
+
+**To deploy your own copy:** create a DynamoDB table named `codeforces-snapshots` with the keys above, and a Python Lambda function with permission for `dynamodb:PutItem` and `dynamodb:Query` on it. The code uses the `eu-north-1` region. Set the environment variables `TRAINER_KEY` and `STUDENTS` (handles separated by commas), then add an API Gateway trigger and a daily schedule with the payload `{"action": "daily_update"}`.
 
 ## How recommendations are chosen
 
@@ -52,7 +88,7 @@ student_two         ✓     ✗     ✓   2/3
 student_three       ✗     ✗     ✗   0/3
 ```
 
-## Getting started
+## Running on your computer
 
 **Requirements:** Python 3 and the `requests` library.
 
@@ -94,7 +130,4 @@ All settings are at the top of `stats.py` and can be changed without touching th
 
 ## Roadmap
 
-- Run the tool on AWS (Lambda and API Gateway) so it can be used from a web link
-- Store weekly snapshots to show each student's progress over time
-- Refresh the data automatically every day
 - A student web page, and a trainer web page behind a login
