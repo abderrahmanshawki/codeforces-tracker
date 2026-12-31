@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import time
 import urllib.error
 import urllib.parse
@@ -35,18 +36,23 @@ CORE_TOPICS = ['implementation', 'math', 'greedy', 'brute force',
 TRAINER_ACTIONS = ['homework', 'group_topics', 'trainer_home', 'add_students', 'remove_student',
                    'assign_homework', 'remove_homework']
 CHANGE_ACTIONS = ['join', 'add_students', 'remove_student',    # these change something that is saved
-                  'assign_homework', 'remove_homework']
+                  'assign_homework', 'remove_homework', 'create_club', 'change_club', 'remove_club']
+ADMIN_ACTIONS = ['admin_home', 'create_club', 'change_club', 'remove_club']   # only the site owner
  
 TABLE_NAME = 'codeforces-snapshots'
 JORDAN_TIME = timezone(timedelta(hours=3))
 MAX_AGE = 25 * 60 * 60           # reuse saved results for up to 25 hours (a day + a little extra)
 REFRESH_AGE = 5 * 60             # the Refresh button fetches again only after 5 minutes
-DAILY_AGE = 60 * 60              # the daily update skips students updated in the last hour
+DAILY_AGE = 3 * 60 * 60          # the nightly update skips students updated in the last 3 hours
+SPARE_SECONDS = 40               # the nightly update stops this long before AWS would stop it
 HOMEWORK_AGE = 10 * 60           # homework looks again if a problem is missing after 10 minutes
 WEB_SECONDS = 18                 # stop asking Codeforces after this, so the link can answer in time
-MAX_STUDENTS = 200               # the nightly update needs about 5 seconds per student
+MAX_STUDENTS = 200               # students in one club
+MAX_CLUBS = 10                   # keeps the nightly update and the costs small
 STUDENT_LIST = '#students'       # where the lists are kept in the table ('#' can't be in a username)
 HOMEWORK_LIST = '#homework'
+CLUB_LIST = '#clubs'
+FIRST_CLUB = 'ju'                # the club that existed before there were several
 MAX_HOMEWORK = 50                # how many homeworks can be saved at once
 MAX_PROBLEMS = 20                # how many problems one homework can have
 HISTORY_DAYS = 90                # how many saved days the progress report shows
@@ -260,55 +266,102 @@ def get_group_snapshots(handles, problems=()):
  
  
 # ---------------------------------------------------------------
-# The student list (kept in the same table)
+# Clubs (kept in the same table). Each club has its own students, homework, trainer key and club code
 # ---------------------------------------------------------------
-def get_students():
-    """Everyone on the list, as usernames in alphabetical order."""
-    students = [item['name'] for item in read_list(STUDENT_LIST)]
-    if not students:                             # first time: copy the old STUDENTS setting
-        students = split_list(os.environ.get('STUDENTS'))
-        for name in students:
-            add_student(name)
-    return sorted(students, key=str.lower)
+def get_clubs():
+    """Every club, as id -> club."""
+    clubs = {item['date']: item for item in read_list(CLUB_LIST)}
+    if not clubs:                                # first time: make a club from the old settings
+        save_club(FIRST_CLUB, 'University of Jordan ACM',
+                  os.environ.get('TRAINER_KEY') or new_key(), os.environ.get('JOIN_CODE') or new_key())
+        clubs = {item['date']: item for item in read_list(CLUB_LIST)}
+    return clubs
+ 
+ 
+def new_key():
+    return secrets.token_urlsafe(12)             # 16 random characters, impossible to guess
+ 
+ 
+def save_club(club_id, name, trainer_key, join_code):
+    """Saves a new club. Returns False if the id is already taken."""
+    try:
+        table.put_item(Item={'handle': CLUB_LIST, 'date': club_id, 'name': name,
+                             'trainer_key': trainer_key, 'join_code': join_code},
+                       ConditionExpression='attribute_not_exists(handle)')
+        return True
+    except (ClientError, BotoCoreError) as error:
+        print('Could not save club:', error)
+        return False
+ 
+ 
+def club_list(list_name, club_id):
+    """Where a club's list is kept: '#students:psut'. The first club keeps the old place, '#students'."""
+    return list_name if club_id == FIRST_CLUB else f'{list_name}:{club_id}'
+ 
+ 
+# ---------------------------------------------------------------
+# The student list of a club
+# ---------------------------------------------------------------
+def get_students(club_id):
+    """Everyone in the club, as usernames in alphabetical order."""
+    names = [item['name'] for item in read_list(club_list(STUDENT_LIST, club_id))]
+    return sorted(names, key=str.lower)
  
  
 def read_list(list_name):
     try:
-        return table.query(KeyConditionExpression=Key('handle').eq(list_name))['Items']
+        # ConsistentRead = always the newest data, even right after a change
+        return table.query(KeyConditionExpression=Key('handle').eq(list_name), ConsistentRead=True)['Items']
     except (ClientError, BotoCoreError) as error:
         print('Could not load', list_name, error)
         return []
  
  
-def add_student(name):
-    table.put_item(Item={'handle': STUDENT_LIST, 'date': name.lower(), 'name': name})
+def find_student(club_id, name):
+    """What is saved about one student of the club, or {} if they aren't in it."""
+    if not name:
+        return {}
+    # If the table can't be read this stops with an error, so a member is never treated as a stranger
+    found = table.query(KeyConditionExpression=Key('handle').eq(club_list(STUDENT_LIST, club_id))
+                        & Key('date').eq(name.lower()), ConsistentRead=True)['Items']
+    return found[0] if found else {}
  
  
-def remove_student(name):
-    table.delete_item(Key={'handle': STUDENT_LIST, 'date': name.lower()})
+def add_student(club_id, name):
+    """Adds a student and returns their pass: a private key that their browser keeps after joining."""
+    student_pass = find_student(club_id, name).get('pass') or new_key()   # adding them again keeps the pass
+    table.put_item(Item={'handle': club_list(STUDENT_LIST, club_id), 'date': name.lower(),
+                         'name': name, 'pass': student_pass})
+    return student_pass
  
  
-def is_student(name):
-    return name.lower() in [student.lower() for student in get_students()]
+def remove_student(club_id, name):
+    table.delete_item(Key={'handle': club_list(STUDENT_LIST, club_id), 'date': name.lower()})
+ 
+ 
+def is_member(club_id, params):
+    """True if the request comes from a browser that joined this club."""
+    student = find_student(club_id, (params.get('member') or '').strip())
+    return same_secret(params.get('pass'), student.get('pass'))
  
  
 # ---------------------------------------------------------------
-# Assigned homework (kept in the same table)
+# The assigned homework of a club
 # ---------------------------------------------------------------
-def get_homework():
-    """Every assigned homework, newest first."""
+def get_homework(club_id):
+    """Every homework assigned in the club, newest first."""
     homework = []
-    for item in read_list(HOMEWORK_LIST):
+    for item in read_list(club_list(HOMEWORK_LIST, club_id)):
         homework.append({'id': item['date'], 'title': item['title'], 'due': item['due'],
                          'problems': json.loads(item['problems'])})
     return sorted(homework, key=lambda h: h['id'], reverse=True)
  
  
-def get_student_homework(handle):
+def get_student_homework(club_id, handle):
     """The homework with a solved mark on each problem, using the student's saved results."""
     saved = load_snapshots(handle, 1)
     solved = saved[0].get('solved', '').split() if saved else []
-    homework = get_homework()
+    homework = get_homework(club_id)
     for item in homework:
         for problem in item['problems']:
             problem['solved'] = problem['id'] in solved
@@ -557,22 +610,33 @@ def build_progress(handle):
  
  
 # ---------------------------------------------------------------
-# Daily update (started by a timer, not by the web link)
+# Nightly update (started by a timer, not by the web link)
 # ---------------------------------------------------------------
-def run_daily_update():
-    """Saves today's numbers for every student on the list."""
-    updated = []
+def run_daily_update(context):
+    """Saves today's numbers for every student of every club.
+ 
+    The timer starts this several times a night. Each run skips students who are already done,
+    so if one run is out of time, the next one continues.
+    """
+    everyone = {}                                # a student in two clubs is updated once
+    for club_id in get_clubs():
+        for name in get_students(club_id):
+            everyone[name.lower()] = name
+    updated = 0
     failed = []
-    for handle in get_students():
+    waiting = 0
+    for handle in everyone.values():
         saved = load_snapshots(handle, 1)
         if saved and is_fresh(saved[0], DAILY_AGE):
-            updated.append(handle)               # already done, e.g. if this run is a retry
+            continue
+        if context and context.get_remaining_time_in_millis() < SPARE_SECONDS * 1000:
+            waiting += 1                         # out of time -> leave the rest for the next run
         elif make_snapshot(handle)[0]:
-            updated.append(handle)
+            updated += 1
         else:
             failed.append(handle)                # wrong handle, or Codeforces didn't answer
-    result = {'updated': updated, 'failed': failed}
-    print('Daily update:', result)               # shows up in the function's logs
+    result = {'students': len(everyone), 'updated': updated, 'failed': failed, 'waiting': waiting}
+    print('Nightly update:', result)             # shows up in the function's logs
     return result
  
  
@@ -593,12 +657,11 @@ def split_list(text):
     return [item.strip() for item in (text or '').split(',') if item.strip()]
  
  
-def has_secret(name, given):
-    """True if `given` matches the secret saved in AWS under `name` (TRAINER_KEY or JOIN_CODE)."""
-    secret = os.environ.get(name, '')
+def same_secret(given, secret):
+    """True if a key or code is right. An empty secret never matches."""
     if not secret:
-        return False                             # not set in AWS -> nobody gets in
-    return hmac.compare_digest(str(given or '').encode(), secret.encode())   # a safe way to do ==
+        return False
+    return hmac.compare_digest(str(given or '').strip().encode(), secret.encode())   # a safe way to do ==
  
  
 def get_params(event):
@@ -618,38 +681,38 @@ def get_params(event):
     return params
  
  
-def handle_join(params):
+def handle_join(params, club):
     """A student adds themselves with the club's join code."""
     handle = (params.get('handle') or '').strip()
     if not handle:
         return respond(400, {'error': 'Please give a handle'})
-    if not has_secret('JOIN_CODE', (params.get('code') or '').strip()):
+    if not same_secret((params.get('code') or '').lower(), club['join_code'].lower()):   # 'ABC' = 'abc'
         return respond(403, {'error': 'That club code is wrong. Ask your trainer for it.'})
-    if len(get_students()) >= MAX_STUDENTS:
+    if not find_student(club['date'], handle) and len(get_students(club['date'])) >= MAX_STUDENTS:
         return respond(400, {'error': 'The student list is full. Tell your trainer.'})
     report = build_student_report(handle, MAX_AGE)   # also checks that the user exists
     if report is None:
         return respond(404, {'error': f'User {handle} not found (or Codeforces could not be reached)'})
-    add_student(report['handle'])
-    return respond(200, {'joined': report['handle']})
+    student_pass = add_student(club['date'], report['handle'])
+    return respond(200, {'joined': report['handle'], 'pass': student_pass})
  
  
-def handle_add(params):
+def handle_add(params, club_id):
     """The trainer adds one or more students."""
     wanted = list(dict.fromkeys(split_list(params.get('handles'))))   # without repeats
     if not wanted:
         return respond(400, {'error': 'Please give at least one username'})
-    if len(get_students()) + len(wanted) > MAX_STUDENTS:
-        return respond(400, {'error': f'The list can hold {MAX_STUDENTS} students.'})
+    if len(get_students(club_id)) + len(wanted) > MAX_STUDENTS:
+        return respond(400, {'error': f'A club can have {MAX_STUDENTS} students.'})
     found, not_found = find_users(wanted)
     if found is None:
         return respond(502, {'error': 'Codeforces could not be reached. Try again in a minute.'})
     for name in found:
-        add_student(name)
-    return respond(200, {'added': found, 'not_found': not_found, 'students': get_students()})
+        add_student(club_id, name)
+    return respond(200, {'added': found, 'not_found': not_found, 'students': get_students(club_id)})
  
  
-def handle_assign(params):
+def handle_assign(params, club_id):
     """The trainer assigns a new homework."""
     ids = read_problem_ids(params.get('problems'))
     if not ids:
@@ -659,7 +722,7 @@ def handle_assign(params):
     due = (params.get('due') or '').strip()
     if due and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', due):
         return respond(400, {'error': 'Please give the due date like 2027-01-15'})
-    if len(get_homework()) >= MAX_HOMEWORK:
+    if len(get_homework(club_id)) >= MAX_HOMEWORK:
         return respond(400, {'error': 'Too many homeworks are saved. Remove an old one first.'})
     problems, not_found = look_up_problems(ids)
     if problems is None:
@@ -668,54 +731,114 @@ def handle_assign(params):
         return respond(400, {'error': 'Not found on Codeforces: ' + ', '.join(not_found) + '. Nothing was assigned.'})
     now = datetime.now(JORDAN_TIME)
     title = (params.get('title') or '').strip()[:80] or 'Homework ' + now.strftime('%d/%m/%Y')
-    table.put_item(Item={'handle': HOMEWORK_LIST, 'date': now.strftime('%Y-%m-%d %H:%M:%S.%f'),
+    table.put_item(Item={'handle': club_list(HOMEWORK_LIST, club_id), 'date': now.strftime('%Y-%m-%d %H:%M:%S.%f'),
                          'title': title, 'due': due, 'problems': json.dumps(problems)})
-    return respond(200, {'homework': get_homework()})
+    return respond(200, {'homework': get_homework(club_id)})
+ 
+ 
+def show_clubs():
+    """Everything the admin page shows, including the keys."""
+    clubs = []
+    for club_id, club in get_clubs().items():
+        clubs.append({'id': club_id, 'name': club['name'], 'trainer_key': club['trainer_key'],
+                      'join_code': club['join_code'], 'students': len(get_students(club_id)),
+                      'can_remove': club_id != FIRST_CLUB})
+    return respond(200, {'clubs': clubs})
+ 
+ 
+def find_key_problem(clubs, club_id, trainer_key, join_code):
+    """Checks the keys the site owner typed. Returns what is wrong, or None if they are fine."""
+    old = clubs.get(club_id, {})
+    if trainer_key != old.get('trainer_key') and not 8 <= len(trainer_key) <= 60:
+        return 'The trainer key must have 8 to 60 characters.'
+    if join_code != old.get('join_code') and not 4 <= len(join_code) <= 60:
+        return 'The club code must have 4 to 60 characters.'
+    if trainer_key.lower() == join_code.lower():
+        return 'The trainer key and the club code must be different, because students know the code.'
+    if same_secret(trainer_key, os.environ.get('ADMIN_KEY')) or same_secret(join_code, os.environ.get('ADMIN_KEY')):
+        return "Don't use your admin key for a club."
+    for other_id, other in clubs.items():
+        used = [other['trainer_key'].lower(), other['join_code'].lower()]
+        if other_id != club_id and (trainer_key.lower() in used or join_code.lower() in used):
+            return f"{other['name']} already uses that key or code. Choose another one."
+    return None
+ 
+ 
+def handle_admin(action, params):
+    """The site owner's tools: see, create, change and remove clubs."""
+    clubs = get_clubs()
+    club_id = (params.get('id') or '').strip().lower()
+    name = (params.get('name') or '').strip()[:60]
+    trainer_key = (params.get('trainer_key') or '').strip()
+    join_code = (params.get('join_code') or '').strip()
+ 
+    if action == 'admin_home':
+        return show_clubs()
+ 
+    if action == 'create_club':
+        if not name or not re.fullmatch(r'[a-z0-9-]{2,20}', club_id):
+            return respond(400, {'error': 'Give a name, and a short name with only letters, numbers and -'})
+        if len(clubs) >= MAX_CLUBS:
+            return respond(400, {'error': f'The site can have {MAX_CLUBS} clubs.'})
+        if club_id in clubs:
+            return respond(400, {'error': f'The short name {club_id} is already taken.'})
+        problem = find_key_problem(clubs, club_id, trainer_key, join_code)
+        if problem:
+            return respond(400, {'error': problem})
+        if not save_club(club_id, name, trainer_key, join_code):
+            return respond(502, {'error': 'The club could not be saved. Try again.'})
+        return show_clubs()
+ 
+    if club_id not in clubs:
+        return respond(404, {'error': 'Club not found'})
+    if action == 'change_club':
+        club = clubs[club_id]
+        # A box left empty keeps what was saved before
+        trainer_key = trainer_key or club['trainer_key']
+        join_code = join_code or club['join_code']
+        problem = find_key_problem(clubs, club_id, trainer_key, join_code)
+        if problem:
+            return respond(400, {'error': problem})
+        table.put_item(Item={**club, 'name': name or club['name'],
+                             'trainer_key': trainer_key, 'join_code': join_code})
+        return show_clubs()
+    if action == 'remove_club':
+        if club_id == FIRST_CLUB:
+            return respond(400, {'error': "The first club can't be removed"})
+        table.delete_item(Key={'handle': CLUB_LIST, 'date': club_id})
+        for list_name in (STUDENT_LIST, HOMEWORK_LIST):
+            for item in read_list(club_list(list_name, club_id)):
+                table.delete_item(Key={'handle': item['handle'], 'date': item['date']})
+        return show_clubs()
+    return respond(400, {'error': f'Unknown action: {action}'})
  
  
 def lambda_handler(event, context):
     """AWS calls this function. The request details are in `event`."""
-    # Web requests always have a 'requestContext', so the link can't start the daily update.
+    # Web requests always have a 'requestContext', so the link can't start the nightly update.
     if event.get('action') == 'daily_update' and 'requestContext' not in event:
-        return run_daily_update()
+        return run_daily_update(context)
  
     params = get_params(event)
     action = params.get('action', 'student')
+    club_id = (params.get('club') or FIRST_CLUB).strip().lower()
  
-    if action in TRAINER_ACTIONS and not has_secret('TRAINER_KEY', params.get('key')):
+    # First decide who is allowed to do this
+    if action in ADMIN_ACTIONS and not same_secret(params.get('key'), os.environ.get('ADMIN_KEY')):
+        return respond(403, {'error': 'This is for the site owner only'})
+    club = None if action in ADMIN_ACTIONS else get_clubs().get(club_id)
+    if action in TRAINER_ACTIONS and not (club and same_secret(params.get('key'), club['trainer_key'])):
         return respond(403, {'error': 'This is for the trainer only'})
     if action in CHANGE_ACTIONS and 'requestContext' in event:
         # Changes must be sent as POST, so opening or previewing a link can't change anything
         if event['requestContext'].get('http', {}).get('method') != 'POST':
             return respond(405, {'error': 'Please use the page to make changes'})
  
-    if action == 'join':
-        return handle_join(params)
-    if action == 'trainer_home':
-        return respond(200, {'students': get_students(), 'homework': get_homework()})
-    if action == 'assign_homework':
-        return handle_assign(params)
-    if action == 'remove_homework':
-        table.delete_item(Key={'handle': HOMEWORK_LIST, 'date': params.get('id') or 'none'})
-        return respond(200, {'homework': get_homework()})
-    if action == 'add_students':
-        return handle_add(params)
-    if action == 'remove_student':
-        remove_student((params.get('handle') or '').strip())
-        return respond(200, {'students': get_students()})
- 
-    if action == 'student':
-        handle = (params.get('handle') or '').strip()
-        if not handle:
-            return respond(400, {'error': 'Please give a handle, e.g. ?handle=tourist'})
-        max_age = REFRESH_AGE if params.get('refresh') else MAX_AGE
-        report = build_student_report(handle, max_age)
-        if report is None:
-            return respond(404, {'error': f'User {handle} not found (or Codeforces could not be reached)'})
-        joined = is_student(report['handle'])
-        homework = get_student_homework(report['handle']) if joined else []   # for club members
-        return respond(200, {**report, 'joined': joined, 'homework': homework})
- 
+    # Things that don't need a club
+    if action in ADMIN_ACTIONS:
+        return handle_admin(action, params)
+    if action == 'clubs':                        # names only, never the keys
+        return respond(200, {'clubs': [{'id': c['date'], 'name': c['name']} for c in get_clubs().values()]})
     if action == 'progress':
         handle = (params.get('handle') or '').strip()
         if not handle:
@@ -724,19 +847,48 @@ def lambda_handler(event, context):
         if progress is None:
             return respond(404, {'error': f'Nothing saved for {handle} yet. Open their report first.'})
         return respond(200, progress)
+    if action == 'student':
+        handle = (params.get('handle') or '').strip()
+        if not handle:
+            return respond(400, {'error': 'Please give a handle, e.g. ?handle=tourist'})
+        max_age = REFRESH_AGE if params.get('refresh') else MAX_AGE
+        report = build_student_report(handle, max_age)
+        if report is None:
+            return respond(404, {'error': f'User {handle} not found (or Codeforces could not be reached)'})
+        # Homework is only for the student it belongs to, not for anyone who types their username
+        own = (params.get('member') or '').strip().lower() == report['handle'].lower()
+        own = own and club is not None and is_member(club_id, params)
+        homework = get_student_homework(club_id, report['handle']) if own else []
+        return respond(200, {**report, 'joined': own, 'homework': homework})
  
-    # No handles in the request -> use the whole student list
-    handles = split_list(params.get('handles')) or get_students()
- 
-    if action == 'leaderboard':
-        return respond(200, build_leaderboard(handles))
+    # Everything else is about one club
+    if club is None:
+        return respond(404, {'error': 'Club not found'})
+    if action == 'join':
+        return handle_join(params, club)
+    if action == 'trainer_home':
+        return respond(200, {'students': get_students(club_id), 'homework': get_homework(club_id)})
+    if action == 'add_students':
+        return handle_add(params, club_id)
+    if action == 'remove_student':
+        remove_student(club_id, (params.get('handle') or '').strip())
+        return respond(200, {'students': get_students(club_id)})
+    if action == 'assign_homework':
+        return handle_assign(params, club_id)
+    if action == 'remove_homework':
+        table.delete_item(Key={'handle': club_list(HOMEWORK_LIST, club_id), 'date': params.get('id') or 'none'})
+        return respond(200, {'homework': get_homework(club_id)})
+    if action == 'leaderboard':                  # for the club's students and trainers
+        if not is_member(club_id, params) and not same_secret(params.get('key'), club['trainer_key']):
+            return respond(403, {'error': 'Join the club first'})
+        return respond(200, build_leaderboard(get_students(club_id)))
     if action == 'group_topics':
-        return respond(200, build_group_topics(handles))
+        return respond(200, build_group_topics(get_students(club_id)))
     if action == 'homework':
-        problems = split_list((params.get('problems') or '').replace(' ', ','))
+        problems = read_problem_ids(params.get('problems'))
         if not problems:
-            return respond(400, {'error': 'Please give problems, e.g. ?problems=4A,1A'})
-        return respond(200, build_homework(handles, problems))
+            return respond(400, {'error': 'Please give problems, e.g. 4A,1A'})
+        return respond(200, build_homework(get_students(club_id), problems))
  
     return respond(400, {'error': f'Unknown action: {action}'})
  

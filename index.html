@@ -91,11 +91,13 @@
   .stack .two { gap: 0 16px; }
   .stack textarea { margin-top: 6px; }
   .done { color: var(--good); font-weight: 600; }
-  .actions { display: flex; align-items: center; gap: 20px; margin-top: 12px; }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 20px; margin-top: 12px; }
   .students { list-style: none; margin: 8px 0 0; padding: 0; max-height: 320px; overflow-y: auto; }
   .students li { display: flex; justify-content: space-between; gap: 16px; padding: 8px 0; border-top: 1px solid var(--line); }
   .students li:first-child { border-top: 0; }
   .students span { overflow-wrap: anywhere; }
+  .facts { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 12px 0 0; }
+  .facts dt { color: var(--muted); } .facts dd { margin: 0; overflow-wrap: anywhere; }
   .top-line { display: flex; justify-content: space-between; gap: 16px; }
   details { margin-top: 12px; } summary { cursor: pointer; color: var(--muted); font-size: 14px; }
  
@@ -111,8 +113,48 @@
 <body>
 <main>
   <h1>Codeforces Tracker</h1>
-  <p class="muted">See your progress and what to practise next.</p>
+  <p class="muted" id="subtitle">See your progress and what to practise next.</p>
+  <p class="muted" id="member-line" hidden></p>
  
+  <section id="choose" hidden>
+    <div class="card">
+      <h2>Choose your club</h2>
+      <p class="muted" id="choose-note">This browser will remember it.</p>
+      <ul class="students" id="club-list"></ul>
+    </div>
+  </section>
+ 
+  <section id="admin" hidden>
+    <div id="admin-locked" style="margin-top:24px">
+      <label for="admin-key">Admin key</label>
+      <form id="admin-form">
+        <input id="admin-key" type="password" autocomplete="off" required>
+        <button class="main-button" id="admin-open">Open</button>
+      </form>
+    </div>
+    <p class="message" id="admin-message" role="status"></p>
+    <div id="admin-tools" hidden>
+      <div class="top-line"><p class="muted">Only you can see this page. Keep the keys private.</p><button class="text-button" id="admin-out">Sign out</button></div>
+      <div class="card">
+        <h2>Create a club</h2>
+        <form id="club-form" class="stack">
+          <div class="two">
+            <div><label for="club-name">Club name</label><input id="club-name" maxlength="60" placeholder="PSUT ACM" autocomplete="off" required></div>
+            <div><label for="club-id">Short name for the link</label><input id="club-id" pattern="[A-Za-z0-9\-]{2,20}" title="2 to 20 letters, numbers or -" placeholder="psut" autocapitalize="none" autocomplete="off" required></div>
+          </div>
+          <div class="two">
+            <div><label for="club-key">Trainer key (8 characters or more)</label><input id="club-key" minlength="8" maxlength="60" autocapitalize="none" autocomplete="off" spellcheck="false" required></div>
+            <div><label for="club-code">Club code for students (4 or more)</label><input id="club-code" minlength="4" maxlength="60" autocapitalize="none" autocomplete="off" spellcheck="false" required></div>
+          </div>
+          <button class="main-button">Create club</button>
+        </form>
+        <p class="message muted" id="club-message" role="status"></p>
+      </div>
+      <div id="clubs"></div>
+    </div>
+  </section>
+ 
+  <div id="club-page" hidden>
   <nav role="tablist">
     <button role="tab" id="tab-report" aria-controls="page-report" aria-selected="true">My report</button>
     <button role="tab" id="tab-board" aria-controls="page-board" aria-selected="false">Leaderboard</button>
@@ -164,6 +206,14 @@
       <div id="homework"></div>
  
       <div class="card">
+        <h2>Solved nothing this week</h2>
+        <p class="muted">Students with no newly solved problems in the last 7 days.</p>
+        <button class="main-button" id="show-quiet" style="margin-top:12px">Show students</button>
+        <p class="message muted" id="quiet-message" role="status"></p>
+        <ul class="students" id="quiet"></ul>
+      </div>
+ 
+      <div class="card">
         <h2>Weakest topics in the group</h2>
         <p class="muted">Number of students with fewer than 10 solved problems in each topic.</p>
         <button class="main-button" id="show-topics" style="margin-top:12px">Show topics</button>
@@ -183,11 +233,13 @@
       </div>
     </div>
   </section>
+  </div>
 </main>
  
 <!-- ============ THE BEHAVIOUR (JavaScript) ============ -->
 <script>
 const API = 'https://kvcc5axrkg.execute-api.eu-north-1.amazonaws.com/default/codeforces-tracker';
+let club = '';                                    // the short name of the club being shown, like 'psut'
 const $ = id => document.getElementById(id);      // short way to find something on the page
  
 // ---------- Asking AWS for data ----------
@@ -196,6 +248,7 @@ const wait = ms => new Promise(done => setTimeout(done, ms));
 // Reading data uses GET. Joining and trainer requests use POST, which keeps the key and the code out of the address.
 async function askApi(params, { post = false, triesLeft = 4 } = {}) {
   let response, data;
+  if (club) params = { club, ...params };
   try {
     const signal = AbortSignal.timeout(35000);
     response = post ? await fetch(API, { method: 'POST', body: JSON.stringify(params), signal })
@@ -328,6 +381,40 @@ function progressChart(days) {
   return [svg, readout];
 }
  
+// ---------- Who is using this browser ----------
+// Joining a club gives the browser a private pass. It is sent with the requests that only members may make.
+let member = null;                                // like { member: 'tourist', pass: '...' }, or null
+function setMember(value) {
+  member = value;
+  try {
+    if (member) localStorage.setItem('member-' + club, JSON.stringify(member));
+    else localStorage.removeItem('member-' + club);
+  } catch {}
+  drawMember();
+}
+function loadMember() {
+  try { member = JSON.parse(localStorage.getItem('member-' + club)); } catch { member = null; }
+  if (member) $('handle').value = member.member;
+  drawMember();
+}
+function drawMember() {
+  const trainer = trainerKey || savedKey();
+  $('member-line').hidden = !member && !trainer;
+  $('member-line').replaceChildren(member ? `Joined as ${member.member}. ` : '', trainer ? 'Signed in as a trainer. ' : '',
+    make('button', { className: 'text-button', onclick: leaveBrowser }, 'Sign out'));
+}
+// Forgets the student and the trainer key on this browser. The student stays in the club.
+function leaveBrowser() {
+  signOut();
+  setMember(null);
+  reportNumber++;                                 // ignore a report that is still loading
+  $('show').disabled = false;
+  $('handle').value = '';
+  try { localStorage.removeItem('handle'); } catch {}
+  for (const id of ['report', 'board', 'report-message', 'board-message']) $(id).replaceChildren();
+  openTab('report');
+}
+ 
 // ---------- The student report ----------
 function drawReport(r) {
   const rec = r.recommendations;
@@ -361,7 +448,7 @@ function drawReport(r) {
       number(r.problems_solved, 'problems solved'), number(r.solved_last_week, 'in the last 7 days'),
       number(r.solved_last_month, 'in the last 30 days'), number(r.strongest_topics[0]?.topic || 'None yet', 'strongest topic')),
     make('div', { id: 'progress' }),
-    r.joined ? '' : joinCard(r.handle));
+    member ? '' : joinCard(r.handle));
  
   if (!r.problems_solved) return;
   const topics = make('div', { className: 'two' }, card('Most solved topics', '', ...topicBars(r.strongest_topics)));
@@ -369,21 +456,28 @@ function drawReport(r) {
   $('report').append(topics, card('Solved by difficulty', 'Number of problems solved at each difficulty', ...difficultyChart(r.solved_by_difficulty)));
 }
  
+// With a username it asks "is this you?". Without one it also asks for the username.
 function joinCard(handle) {
-  const code = make('input', { id: 'code', autocomplete: 'off', required: true });
+  const username = make('input', { id: 'join-handle', autocomplete: 'off', autocapitalize: 'none', spellcheck: false, required: true });
+  const code = make('input', { id: 'code', autocomplete: 'off', autocapitalize: 'none', required: true });
   const button = make('button', { className: 'main-button' }, 'Join');
   const message = make('p', { className: 'message muted' });
   message.setAttribute('role', 'status');
-  const form = make('form', {}, code, button);
-  const box = card('Join the club', "You'll see your homework here and appear on the leaderboard. Your username and the number of problems you solve will be visible to anyone who opens this page. Your trainer can remove you at any time.",
-    make('label', { htmlFor: 'code' }, 'Club code from your trainer'), form, message);
+  const about = "You'll see your homework and the club's leaderboard. Your username and the number of problems you solve will be visible to the club's members. Already on your trainer's list? Enter the code once on each device. A private window forgets it when you close it.";
+  const codeLabel = make('label', { htmlFor: 'code' }, 'Club code from your trainer');
+  const form = handle ? make('form', {}, code, button)
+    : make('form', { className: 'stack' }, make('label', { htmlFor: 'join-handle' }, 'Your Codeforces username'), username, codeLabel, code, button);
+  const box = card(handle ? `Are you ${handle}? Join the club` : 'Join the club to see its leaderboard', about, handle ? codeLabel : '', form, message);
   form.onsubmit = async event => {
     event.preventDefault();
     button.disabled = true;
     message.textContent = 'Joining.';
     try {
-      await askApi({ action: 'join', handle, code: code.value }, { post: true });
-      await showReport(handle);                   // show it again, now with the homework
+      const joined = await askApi({ action: 'join', handle: handle || username.value.trim(), code: code.value }, { post: true });
+      setMember({ member: joined.joined, pass: joined.pass });
+      $('handle').value = joined.joined;
+      if (!handle) { await showBoard(); return; }
+      await showReport(joined.joined);            // show it again, now with the homework
       if (!$('report-message').textContent) $('report-message').textContent = "You've joined the club. Your numbers will be updated every night.";
     } catch (error) {
       message.textContent = error.message;
@@ -410,11 +504,13 @@ async function showReport(handle, refresh = false) {
   $('report-message').textContent = 'Loading the report. If the data is new, this takes about 10 seconds.';
   $('show').disabled = true;
   try {
-    const report = await askApi(refresh ? { handle, refresh: 1 } : { handle });
+    const asked = member;
+    const report = await askApi({ handle, ...(refresh && { refresh: 1 }), ...asked }, { post: Boolean(asked) });
     if (mine !== reportNumber) return;
+    if (asked && asked.member.toLowerCase() === report.handle.toLowerCase() && !report.joined) setMember(null);   // the trainer removed them
     drawReport(report);
     $('report-message').textContent = '';
-    try { localStorage.setItem('handle', report.handle); } catch {}   // remember the username for next time
+    try { if (!member) localStorage.setItem('handle', report.handle); } catch {}   // remember the username for next time
     const progress = await askApi({ action: 'progress', handle }).catch(() => null);
     if (progress && mine === reportNumber) drawProgress(progress);
   } catch (error) {
@@ -427,10 +523,16 @@ async function showReport(handle, refresh = false) {
 // ---------- The leaderboard ----------
 async function showBoard() {
   $('board').replaceChildren();
+  const key = trainerKey || savedKey();
+  if (!member && !key) {
+    $('board-message').textContent = '';
+    $('board').replaceChildren(joinCard());
+    return;
+  }
   $('board-message').textContent = 'Loading the leaderboard.';
   try {
-    const { leaderboard, waiting } = await askApi({ action: 'leaderboard' });
-    const own = $('handle').value.trim().toLowerCase();
+    const { leaderboard, waiting } = await askApi({ action: 'leaderboard', ...member, ...(key && { key }) }, { post: true });
+    const own = member ? member.member.toLowerCase() : '';
     const body = make('tbody');
     for (const row of leaderboard) {
       const name = make('button', { className: 'name-button', onclick: () => showReport(row.handle) }, row.handle);
@@ -444,10 +546,18 @@ async function showBoard() {
     $('board-message').textContent = waitingNote(waiting);
   } catch (error) {
     $('board-message').textContent = error.message;
+    if (error.message !== 'Join the club first') return;
+    signOut();                                    // removed by the trainer, or the trainer key changed
+    setMember(null);
+    $('board-message').textContent = "You're not in this club any more. Join again to see the leaderboard.";
+    $('board').replaceChildren(joinCard());
   }
 }
  
 // ---------- The trainer section ----------
+function savedKey() {
+  try { return sessionStorage.getItem('key-' + club) || ''; } catch { return ''; }
+}
 let trainerKey = '';                              // kept only while this browser tab is open
 const askTrainer = params => askApi({ ...params, key: trainerKey }, { post: true });
  
@@ -457,16 +567,18 @@ async function openTrainer(key) {
   $('trainer-message').textContent = 'Checking the key.';
   try {
     const { students, homework } = await askTrainer({ action: 'trainer_home' });
-    try { sessionStorage.setItem('key', key); } catch {}
+    try { sessionStorage.setItem('key-' + club, key); } catch {}
     $('key').value = '';
     $('trainer-locked').hidden = true;
     $('trainer-open').hidden = false;
+    drawMember();
     $('trainer-message').textContent = '';
     drawStudents(students);
     drawHomework(homework);
   } catch (error) {
     trainerKey = '';
-    try { sessionStorage.removeItem('key'); } catch {}
+    try { sessionStorage.removeItem('key-' + club); } catch {}
+    drawMember();
     $('trainer-message').textContent = error.message.includes('trainer only') ? 'That key is wrong. Check it and try again.' : error.message;
   } finally {
     $('open').disabled = false;
@@ -475,11 +587,12 @@ async function openTrainer(key) {
  
 function signOut() {
   trainerKey = '';
-  try { sessionStorage.removeItem('key'); } catch {}
-  for (const id of ['homework', 'topics', 'students']) $(id).replaceChildren();
-  for (const id of ['assign-message', 'topics-message', 'students-message']) $(id).textContent = '';
+  try { sessionStorage.removeItem('key-' + club); } catch {}
+  for (const id of ['homework', 'topics', 'quiet', 'students', 'board', 'board-message']) $(id).replaceChildren();
+  for (const id of ['assign-message', 'topics-message', 'quiet-message', 'students-message']) $(id).textContent = '';
   $('trainer-open').hidden = true;
   $('trainer-locked').hidden = false;
+  drawMember();
 }
  
 // Runs one trainer tool: turns its button off, shows a message, and shows any error
@@ -492,16 +605,17 @@ async function runTool(message, button, busyText, work) {
   finally { button.disabled = false; }
 }
  
-// A Remove button that needs a second click, so nothing is removed by accident
-function removeButton(name, work) {
-  const button = make('button', { className: 'text-button' }, 'Remove');
-  button.ariaLabel = 'Remove ' + name;
+// A button that needs a second click, so nothing is removed by accident
+function sureButton(text, sureText, name, work) {
+  const button = make('button', { className: 'text-button' });
   let sure = false;
-  const show = (value, text) => { sure = value; button.textContent = text; button.ariaLabel = `${text} (${name})`; };
-  button.onclick = () => { if (sure) work(button); else show(true, 'Click again to remove'); };
-  button.onblur = () => show(false, 'Remove');
+  const show = value => { sure = value; button.textContent = sure ? sureText : text; button.ariaLabel = `${button.textContent} (${name})`; };
+  button.onclick = () => { if (sure) work(button); else show(true); };
+  button.onblur = () => show(false);
+  show(false);
   return button;
 }
+const removeButton = (name, work) => sureButton('Remove', 'Click again to remove', name, work);
  
 function drawStudents(students) {
   $('students-title').textContent = `Students (${students.length})`;
@@ -560,6 +674,13 @@ $('assign-form').onsubmit = event => {
     return 'Assigned. Students will see it the next time they open their report.';
   });
 };
+$('show-quiet').onclick = event => runTool('quiet', event.target, 'Loading.', async () => {
+  const { leaderboard, waiting } = await askTrainer({ action: 'leaderboard' });
+  const quiet = leaderboard.filter(row => row.inactive_this_week);
+  $('quiet').replaceChildren(...quiet.map(row => make('li', {}, make('span', {}, row.handle), make('span', { className: 'muted' }, `${row.this_month} in 30 days`))));
+  if (!leaderboard.length && !waiting.length) return 'Add some students first.';
+  return `${quiet.length} of ${plural(leaderboard.length, 'student')}. ${waitingNote(waiting)}`;
+});
 $('show-topics').onclick = event => runTool('topics', event.target, 'Loading.', async () => {
   const result = await askTrainer({ action: 'group_topics' });
   if (!result.students_found && !result.waiting.length) return 'Add some students first.';
@@ -577,6 +698,105 @@ $('add-form').onsubmit = event => {
   });
 };
  
+// ---------- The admin page (open it by adding ?admin to the address) ----------
+let adminKey = '';                                // never saved, so it has to be typed each time
+const askAdmin = params => askApi({ ...params, key: adminKey }, { post: true });
+const clubLink = id => `${location.origin}${location.pathname}?club=${id}`;
+ 
+$('admin-form').onsubmit = event => {
+  event.preventDefault();
+  adminKey = $('admin-key').value.trim();
+  runTool('admin', $('admin-open'), 'Checking the key.', async () => {
+    let result;
+    try { result = await askAdmin({ action: 'admin_home' }); }
+    catch (error) {
+      adminKey = '';
+      if (error.message.includes('site owner')) throw new Error('That key is wrong. Check it and try again.');
+      throw error;
+    }
+    $('admin-key').value = '';
+    $('admin-locked').hidden = true;
+    $('admin-tools').hidden = false;
+    drawClubs(result.clubs);
+  });
+};
+$('admin-out').onclick = () => {
+  adminKey = '';
+  $('clubs').replaceChildren();
+  $('admin-tools').hidden = true;
+  $('admin-locked').hidden = false;
+};
+$('club-form').onsubmit = event => {
+  event.preventDefault();
+  runTool('club', event.submitter || event.target.querySelector('button'), 'Creating the club.', async () => {
+    const name = $('club-name').value;
+    drawClubs((await askAdmin({ action: 'create_club', name, id: $('club-id').value, trainer_key: $('club-key').value, join_code: $('club-code').value })).clubs);
+    event.target.reset();
+    return `Created ${name}. Copy the message below and send it to their trainer.`;
+  });
+};
+ 
+function drawClubs(clubs) {
+  $('clubs').replaceChildren(...clubs.map(c => {
+    const message = make('p', { className: 'message muted' });
+    message.setAttribute('role', 'status');
+    const change = (button, params) => runTool(message, button, 'Saving.', async () => {
+      drawClubs((await askAdmin({ id: c.id, ...params })).clubs);
+    });
+    const invite = `Codeforces Tracker for ${c.name}\n\nPage: ${clubLink(c.id)}\nTrainer key (trainers only): ${c.trainer_key}\nClub code (for your students to join): ${c.join_code}\n\nOpen the page, go to the Trainer tab and enter the trainer key to add students and assign homework.`;
+    const copy = make('button', { className: 'main-button' }, 'Copy message for the trainer');
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(invite); message.textContent = 'Copied. It contains the trainer key, so send it only to that club\'s trainer.'; }
+      catch { message.textContent = "Couldn't copy. Select the details above and copy them yourself."; }
+    };
+    const box = (label, value) => make('label', {}, label, make('input', { value, maxLength: 60, required: true, autocomplete: 'off', autocapitalize: 'none', spellcheck: false }));
+    const name = box('Club name', c.name), key = box('Trainer key', c.trainer_key), code = box('Club code', c.join_code);
+    const save = make('button', { className: 'main-button' }, 'Save changes');
+    const edit = make('form', { className: 'stack' }, name, make('div', { className: 'two' }, key, code),
+      make('p', { className: 'muted', style: 'margin-top:8px' }, 'If you change a key or code, the old one stops working.'), save);
+    edit.onsubmit = event => {
+      event.preventDefault();
+      const [newName, newKey, newCode] = [name, key, code].map(label => label.querySelector('input').value);
+      change(save, { action: 'change_club', name: newName, trainer_key: newKey, join_code: newCode });
+    };
+    const facts = make('dl', { className: 'facts' });
+    for (const [label, value] of [['Link', make('a', { href: clubLink(c.id) }, clubLink(c.id))], ['Trainer key', c.trainer_key], ['Club code', c.join_code], ['Students', String(c.students)]]) {
+      facts.append(make('dt', {}, label), make('dd', {}, value));
+    }
+    return card(c.name, '', facts, make('div', { className: 'actions' }, copy), message,
+      make('details', {}, make('summary', {}, 'Change name, keys or remove'), edit,
+        c.can_remove ? make('div', { className: 'actions' }, sureButton('Remove club', 'This deletes its students and homework. Click again', c.name, b => change(b, { action: 'remove_club' }))) : ''));
+  }));
+}
+ 
+// ---------- Choosing the club ----------
+function openClub(chosen) {
+  club = chosen.id;
+  try { localStorage.setItem('club', club); } catch {}
+  history.replaceState(null, '', '?club=' + club);   // so the address can be shared
+  document.title = `${chosen.name} - Codeforces Tracker`;
+  $('subtitle').replaceChildren(chosen.name + '. ', make('button', { className: 'text-button', onclick: () => { location.href = '?choose'; } }, 'Change club'));
+  $('choose').hidden = true;
+  $('club-page').hidden = false;
+  loadMember();
+}
+ 
+async function start() {
+  const address = new URLSearchParams(location.search);
+  if (address.has('admin')) { $('admin').hidden = false; $('subtitle').textContent = 'Admin'; return; }
+  let clubs;
+  try { clubs = (await askApi({ action: 'clubs' })).clubs; }
+  catch (error) { $('subtitle').textContent = error.message; return; }
+  let remembered = '';
+  try { remembered = localStorage.getItem('club') || ''; } catch {}
+  const wanted = (address.get('club') || (address.has('choose') ? '' : remembered)).toLowerCase();
+  const found = clubs.find(c => c.id === wanted) || (clubs.length === 1 && clubs[0]);
+  if (found) { openClub(found); return; }
+  if (address.get('club')) $('choose-note').textContent = "That link doesn't match a club. Choose yours here.";
+  $('club-list').replaceChildren(...clubs.map(c => make('li', {}, make('button', { className: 'name-button', onclick: () => openClub(c) }, c.name))));
+  $('choose').hidden = false;
+}
+ 
 // ---------- Tabs and start ----------
 function openTab(name) {
   for (const tab of ['report', 'board', 'trainer']) {
@@ -588,8 +808,7 @@ $('tab-report').onclick = () => openTab('report');
 $('tab-board').onclick = () => { openTab('board'); showBoard(); };
 $('tab-trainer').onclick = () => {
   openTab('trainer');
-  let saved = '';
-  try { saved = sessionStorage.getItem('key') || ''; } catch {}
+  const saved = savedKey();
   if (saved && !trainerKey) openTrainer(saved);
 };
 $('form').onsubmit = event => {
@@ -598,6 +817,7 @@ $('form').onsubmit = event => {
   if (handle) showReport(handle);
 };
 try { $('handle').value = localStorage.getItem('handle') || ''; } catch {}
+start();
 </script>
 </body>
 </html>
